@@ -241,10 +241,24 @@ static inline void sparse_wg_native(SPARSE_WG_ARGS, uint32_t *scratch, unsigned 
     }
   }
 }
+// The packed scratch layout above describes two separate K halves. FULLK
+// profiles consume both halves in one uop with a different B/metadata layout.
+template <class A, class B, class It, class Ot>
+static inline void sparse_wg_dispatch(SPARSE_WG_ARGS, uint32_t *scratch, unsigned commit_queue) {
+  using WG = vt::wgmma_context<32, It, Ot, true>;
+  if constexpr (WG::sp_fullk) {
+    const uint32_t regs[] = {a0, a1, a2, a3};
+    sparse_wg_scalar<A, B>(n, da, db, scale, warp, acc, flags, meta, regs);
+    if (commit_queue) __cupbop_wgmma_commit_completed_group(commit_queue);
+  } else {
+    sparse_wg_native<A, B, It, Ot>(n, da, db, scale, warp, acc, flags, meta,
+                                  a0, a1, a2, a3, scratch, commit_queue);
+  }
+}
 #define SPARSE_WG_NATIVE(type, A, B, It, Ot) \
 extern "C" __attribute__((always_inline, convergent)) void __cupbop_sparse_wgmma_##type##_native(SPARSE_WG_ARGS, uint32_t *scratch, unsigned commit_queue) { \
   sparse_wg_expand_acc(n, scale, flags, acc); \
-  sparse_wg_native<__cupbop_el_##A, __cupbop_el_##B, vt::It, vt::Ot>(n, da, db, scale, warp, acc, flags, meta, a0, a1, a2, a3, scratch, commit_queue); \
+  sparse_wg_dispatch<__cupbop_el_##A, __cupbop_el_##B, vt::It, vt::Ot>(n, da, db, scale, warp, acc, flags, meta, a0, a1, a2, a3, scratch, commit_queue); \
   sparse_wg_pack_acc(n, flags, acc); \
 }
 SPARSE_WG_NATIVE(f16, f16, f16, fp16, fp32)

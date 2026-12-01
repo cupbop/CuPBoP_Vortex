@@ -3,12 +3,27 @@ set -eo pipefail
 v=$1 suite=$2
 variant=base
 [[ $suite == hopper ]] && variant=wgmma
+[[ $suite == hopper-high || $suite == sm90 ]] && variant=h100
 source "$(dirname "$(realpath "$0")")/setup_env.sh" "$v" "$variant"
 set -u
 export TMPDIR="$ARTIFACT_ROOT/results/$v/regression"
 mkdir -p "$TMPDIR"
 cd "$CuPBoP_PATH"
 case $suite in
+sm90)
+  dst=$(mktemp -d "$TMPDIR/sm90.XXXXXXXX")
+  echo "$dst"
+  git clone --quiet --local "$CULIFTER_HOME" "$dst/source"
+  cd "$dst/source"
+  export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" CULIFTER_SIMX_RESULTS="$dst/runs"
+  workers=()
+  if python -c 'import xdist' 2>/dev/null; then workers=(-n "${SM90_JOBS:-4}"); fi
+  python "$ARTIFACT_ROOT/culibSelector/portCompass/vortex_config/profile.py" --run h100 "$ARTIFACT_ROOT/build/profiles" \
+    python -m pytest "${workers[@]}" -v -ra test/test_sm90_nvvm.py;;
+hopper-high)
+  export CUPBOP_HOPPER_LIFTED=1 CUPBOP_HOPPER_GSB_ONLY=1 CUPBOP_HOPPER_REQUIRE_HIGH=1 CUPBOP_HOPPER_NVCC="$NVCC"
+  python "$ARTIFACT_ROOT/culibSelector/portCompass/vortex_config/profile.py" --run h100 "$ARTIFACT_ROOT/build/profiles" \
+    bash ci/hopper_pipeline_test.sh;;
 vecadd)
   other=12.9
   [[ $v == 12.9 ]] && other=13.2

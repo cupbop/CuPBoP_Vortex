@@ -103,6 +103,49 @@ __attribute__((always_inline)) int __activemask(void) {
   return (int)vx_active_threads();
 }
 
+// A Vortex SHFL addresses one ALU lane group. Preserve CUDA's 32-lane
+// warp scope when the profile has a narrower physical permute network.
+enum class Shuffle { Index, Up, Down, Butterfly };
+
+#if defined(VX_CFG_NUM_ALU_LANES) && VX_CFG_NUM_THREADS == 32 && VX_CFG_NUM_ALU_LANES < 32
+static volatile uint32_t shuffle_slots[VX_CFG_NUM_CLUSTERS * VX_CFG_NUM_CORES][VX_CFG_NUM_WARPS][32];
+#endif
+
+template <Shuffle mode>
+static inline __attribute__((always_inline, convergent)) uint32_t
+cupbop_shuffle(uint32_t value, int b, int clamp, int mask) {
+#if defined(VX_CFG_NUM_ALU_LANES) && VX_CFG_NUM_THREADS == 32 && VX_CFG_NUM_ALU_LANES < 32
+  // Hardware warp slots are exclusive to a resident warp. Keep exchanges
+  // out of the CTA's shared address range (which belongs to the kernel).
+  auto *row = shuffle_slots[vx_core_id()][vx_warp_id()];
+  const int lane = vx_thread_id(), lo = lane & mask;
+  const int hi = lo | (clamp & ~mask);
+  b &= 31;
+  int src;
+  if constexpr (mode == Shuffle::Up) {
+    src = lane - b;
+    if (src < hi) src = lane;
+  } else {
+    if constexpr (mode == Shuffle::Down) src = lane + b;
+    if constexpr (mode == Shuffle::Butterfly) src = lane ^ b;
+    if constexpr (mode == Shuffle::Index) src = lo | (b & ~mask);
+    if (src > hi) src = lane;
+  }
+  size_t active = vx_active_threads();
+  row[lane] = value;
+  vx_fence();
+  vx_wsync();
+  uint32_t result = row[((active >> src) & 1) ? src : lane];
+  vx_wsync();
+  return result;
+#else
+  if constexpr (mode == Shuffle::Index) return vx_shfl_idx(value, b, clamp, mask);
+  if constexpr (mode == Shuffle::Up) return vx_shfl_up(value, b, clamp, mask);
+  if constexpr (mode == Shuffle::Down) return vx_shfl_down(value, b, clamp, mask);
+  if constexpr (mode == Shuffle::Butterfly) return vx_shfl_bfly(value, b, clamp, mask);
+#endif
+}
+
 // The `c` parameter received here is NVPTX's encoded shfl operand (per the
 // SHFL.SYNC instruction): bits [4:0] hold the per-direction clamp and bits
 // [12:8] hold the segment-id mask. Clang lowers CUDA's
@@ -122,7 +165,7 @@ __attribute__((always_inline, convergent)) int __shfl_sync(int mem_mask, int var
                                                int srcLane, int c) {
   int clamp = c & 0x1F;
   int mask = (c >> 8) & 0x1F;
-  return vx_shfl_idx((size_t)var, srcLane, clamp, mask);
+  return cupbop_shuffle<Shuffle::Index>(var, srcLane, clamp, mask);
 }
 
 __attribute__((always_inline, convergent)) float __shfl_sync(int mem_mask, float var,
@@ -130,7 +173,7 @@ __attribute__((always_inline, convergent)) float __shfl_sync(int mem_mask, float
   int clamp = c & 0x1F;
   int mask = (c >> 8) & 0x1F;
   int vali = *reinterpret_cast<int *>(&var);
-  int ri = vx_shfl_idx(vali, srcLane, clamp, mask);
+  int ri = cupbop_shuffle<Shuffle::Index>(vali, srcLane, clamp, mask);
   return *reinterpret_cast<float *>(&ri);
 }
 
@@ -138,7 +181,7 @@ __attribute__((always_inline, convergent)) int __shfl_up_sync(int mem_mask, int 
                                                   int delta, int c) {
   int clamp = c & 0x1F;
   int mask = (c >> 8) & 0x1F;
-  return vx_shfl_up((size_t)var, delta, clamp, mask);
+  return cupbop_shuffle<Shuffle::Up>(var, delta, clamp, mask);
 }
 
 __attribute__((always_inline, convergent)) float __shfl_up_sync(int mem_mask, float var,
@@ -146,7 +189,7 @@ __attribute__((always_inline, convergent)) float __shfl_up_sync(int mem_mask, fl
   int clamp = c & 0x1F;
   int mask = (c >> 8) & 0x1F;
   int vali = *reinterpret_cast<int *>(&var);
-  int ri = vx_shfl_up(vali, delta, clamp, mask);
+  int ri = cupbop_shuffle<Shuffle::Up>(vali, delta, clamp, mask);
   return *reinterpret_cast<float *>(&ri);
 }
 
@@ -154,7 +197,7 @@ __attribute__((always_inline, convergent)) int __shfl_down_sync(int mem_mask, in
                                                     int delta, int c) {
   int clamp = c & 0x1F;
   int mask = (c >> 8) & 0x1F;
-  return vx_shfl_down((size_t)var, delta, clamp, mask);
+  return cupbop_shuffle<Shuffle::Down>(var, delta, clamp, mask);
 }
 
 __attribute__((always_inline, convergent)) float __shfl_down_sync(int mem_mask, float var,
@@ -162,7 +205,7 @@ __attribute__((always_inline, convergent)) float __shfl_down_sync(int mem_mask, 
   int clamp = c & 0x1F;
   int mask = (c >> 8) & 0x1F;
   int vali = *reinterpret_cast<int *>(&var);
-  int ri = vx_shfl_down(vali, delta, clamp, mask);
+  int ri = cupbop_shuffle<Shuffle::Down>(vali, delta, clamp, mask);
   return *reinterpret_cast<float *>(&ri);
 }
 
@@ -170,7 +213,7 @@ __attribute__((always_inline, convergent)) int __shfl_xor_sync(int mem_mask, int
                                                    int laneMask, int c) {
   int clamp = c & 0x1F;
   int mask = (c >> 8) & 0x1F;
-  return vx_shfl_bfly((size_t)var, laneMask, clamp, mask);
+  return cupbop_shuffle<Shuffle::Butterfly>(var, laneMask, clamp, mask);
 }
 
 __attribute__((always_inline, convergent)) float __shfl_xor_sync(int mem_mask, float var,
@@ -178,7 +221,7 @@ __attribute__((always_inline, convergent)) float __shfl_xor_sync(int mem_mask, f
   int clamp = c & 0x1F;
   int mask = (c >> 8) & 0x1F;
   int vali = *reinterpret_cast<int *>(&var);
-  int ri = vx_shfl_bfly(vali, laneMask, clamp, mask);
+  int ri = cupbop_shuffle<Shuffle::Butterfly>(vali, laneMask, clamp, mask);
   return *reinterpret_cast<float *>(&ri);
 }
 
@@ -364,7 +407,7 @@ extern "C" __attribute__((always_inline, convergent)) int __cupbop_hw_ballot(int
   return (int)vx_vote_ballot(v);
 }
 extern "C" __attribute__((always_inline, convergent)) int __cupbop_hw_shfl_idx(int v, int lane, int clamp) {
-  return vx_shfl_idx((size_t)v, lane, clamp, 0);
+  return cupbop_shuffle<Shuffle::Index>(v, lane, clamp, 0);
 }
 // PTX shfl.sync source lane (ISA 'shfl.sync' semantics) for a logical 32-lane warp:
 // mode 0 idx, 1 up, 2 down, 3 bfly; b = srcLane/delta/laneMask; c = clamp | segmask<<8.
@@ -1120,7 +1163,7 @@ static inline float __cupbop_bf16_to_f32(uint32_t h) { // bf16 = upper half of f
   uint32_t bits = (h & 0xffffu) << 16; float f; __builtin_memcpy(&f, &bits, 4); return f;
 }
 static inline uint32_t __cupbop_shfl32(uint32_t v, int src_lane) {
-  return (uint32_t)vx_shfl_idx((size_t)v, src_lane, 31, 0); // full-warp index gather
+  return (uint32_t)cupbop_shuffle<Shuffle::Index>(v, src_lane, 31, 0); // full-warp index gather
 }
 
 // movmatrix.sync.aligned.m8n8.trans.b16: 8x8 b16 matrix, lane holds M[g][2t..2t+1]; result is the
@@ -1200,7 +1243,7 @@ extern "C" __attribute__((always_inline)) void __cupbop_mma_m16n8k8_bf16f32_sw(u
 static inline float __cupbop_u32_as_f32(uint32_t u) { float f; __builtin_memcpy(&f, &u, 4); return f; }
 static inline float __cupbop_shflf(float v, int src_lane) {
   uint32_t u; __builtin_memcpy(&u, &v, 4);
-  u = (uint32_t)vx_shfl_idx((size_t)u, src_lane, VX_CFG_NUM_THREADS - 1, 0);
+  u = (uint32_t)cupbop_shuffle<Shuffle::Index>(u, src_lane, VX_CFG_NUM_THREADS - 1, 0);
   float f; __builtin_memcpy(&f, &u, 4); return f;
 }
 #if VX_CFG_NUM_THREADS == 32

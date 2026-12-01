@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # Run after installing LLVM, Vortex toolchain components and the CuLifter env.
 set -eo pipefail
+if [[ ${2:-base} == h100 && ${3:-all} != cupbop ]]; then
+  root=$(cd "$(dirname "$(realpath "$0")")/../../.." && pwd -P)
+  (source "$HOME/vortex_tutorial_2026/sysdeps_env.sh"
+   export VORTEX_SRC="$(realpath "$root/vortex-RT-knobs")" BUILD_ROOT="$root/build/profiles" TOOLDIR="$root/tools"
+   export PATH="$TOOLDIR/llvm-vortex/bin:$PATH"
+   JOBS=${JOBS:-20} bash "$root/culibSelector/portCompass/vortex_config/build.sh" h100)
+fi
 source "$(dirname "$(realpath "$0")")/setup_env.sh" "${1:-13.2}" "${2:-base}"
 set -u
 cd "$ARTIFACT_ROOT"
-if [[ ${3:-all} != cupbop ]]; then
+if [[ ${3:-all} != cupbop && ${2:-base} != h100 ]]; then
   (source "$HOME/vortex_tutorial_2026/sysdeps_env.sh"; make -C "$VORTEX_HOME/third_party" -j12 softfloat ramulator)
   cupbop_v3_ensure_simx "$VORTEX_PATH" "$VORTEX_CONFIGS"
 fi

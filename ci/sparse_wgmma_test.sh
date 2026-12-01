@@ -24,6 +24,15 @@ if [[ ${CUPBOP_MMA_LOWERING:-auto} != sw ]] &&
     has_flag VX_CFG_TCU_WGMMA_ENABLE && has_flag VX_CFG_TCU_SPARSE_ENABLE; then
   native=1
 fi
+# FULLK doubles the native sparse K tile when FEDP2K is enabled.
+# The CuPBoP scratch format for two independent half-K issues uses the
+# scalar implementation on this geometry.
+read -ra profile_flags <<< "${VORTEX_CONFIGS:-}"
+if printf '%s\n' '#include "VX_config.h"' \
+    '#if defined(VX_CFG_TCU_SPARSE_FULLK_ENABLE) && defined(VX_CFG_TCU_FEDP2K)' \
+    'sparse_fullk' '#endif' | cpp -P "${profile_flags[@]}" -I"$VORTEX_PATH/sw" | grep -Fx sparse_fullk >/dev/null; then
+  native=0
+fi
 expected=$native
 if has_flag VX_CFG_TCU_FP16_DISABLE; then expected=0; fi
 

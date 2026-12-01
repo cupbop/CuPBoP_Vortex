@@ -126,8 +126,11 @@ PY
 
   bash "$CuPBoP_PATH/ci/hopper_named_scoreboards.sh" "$PWD"
 
-  if [[ " ${VORTEX_CONFIGS:-} " =~ [[:space:]]-DVX_CFG_LMEM_LOG_SIZE=([0-9]+)[[:space:]] ]] &&
-     (( BASH_REMATCH[1] >= 17 )); then
+  # Use physical bytes from the native build (some profiles have a rounded
+  # address window larger than their physical LMEM).
+  read -ra profile_flags <<< "${VORTEX_CONFIGS:-}"
+  if printf '%s\n' '#include "VX_config.h"' '#if VX_CFG_LMEM_SIZE >= 131072' 'high_scratch_supported' '#endif' |
+       cpp -P "${profile_flags[@]}" -I"$VORTEX_PATH/sw" | grep -Fx high_scratch_supported >/dev/null; then
     high="$work/examples/gsb-high-$(basename "$work")"
     mkdir "$high"
     cp Makefile hopper_wgmma_gsb.cu "$high/"
@@ -157,10 +160,20 @@ records = [json.loads(line) for line in Path("perf.jsonl").read_text().splitline
 assert len(records) == 1, records
 counters = records[0]["val"]
 assert counters["tcu.lmem_reads"] == 0 and counters["core.instr_tcu"] > 0, counters
-print("high scratch: register MMA, tagged commits, and both waits completed")
+print("high scratch: register MMA, tagged commits, and both waits completed",
+      {k: counters[k] for k in ("tcu.lmem_reads", "core.instr_tcu")})
 PY
+  elif [[ ${CUPBOP_HOPPER_REQUIRE_HIGH:-0} == 1 ]]; then
+    echo "High-address scratch requires at least 131072 bytes of physical LMEM" >&2
+    exit 1
   fi
 )
+
+if [[ ${CUPBOP_HOPPER_GSB_ONLY:-0} == 1 ]]; then
+  : "${CULIFTER_ENV:?select the CuLifter environment}"
+  run_lifted_gsb
+  exit
+fi
 
 run_gemm linear 0 0
 run_gemm swizzle32 32 0 3

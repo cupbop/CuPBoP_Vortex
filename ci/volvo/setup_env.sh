@@ -1,4 +1,4 @@
-# Source in bash: source /path/to/artifact/setup_env.sh [12.9|13.2] [base|wgmma]
+# Source in bash: source /path/to/artifact/setup_env.sh [12.9|13.2] [base|wgmma|h100]
 export ARTIFACT_ROOT="$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../../.." && pwd -P)"
 export CuPBoP_PATH="$ARTIFACT_ROOT/CuPBoP_Vortex"
 export VORTEX_HOME="$ARTIFACT_ROOT/vortex-RT-knobs"
@@ -24,7 +24,25 @@ export VORTEX_PATH="$ARTIFACT_ROOT/build/vortex64"
 case ${2:-base} in
   base) ;;
   wgmma) VORTEX_PATH+="-wgmma"; VORTEX_CONFIGS+=" -DVX_CFG_TCU_WGMMA_ENABLE -DVX_CFG_TCU_SPARSE_ENABLE";;
-  *) echo "Expected base or wgmma" >&2; return 2;;
+  h100)
+    VORTEX_PATH="$ARTIFACT_ROOT/build/profiles/h100"
+    if [[ ! -s $VORTEX_PATH/profile.json ]]; then
+      echo "Build the PortCompass h100 profile with ci/volvo/build-volvo.sh $volvo_sdk h100" >&2
+      return 2
+    fi
+    VORTEX_CONFIGS=$(python3 "$VORTEX_HOME/ci/gen_config.py" --config="$VORTEX_HOME/VX_config.toml" \
+      --profile="$VORTEX_PATH/profile.json" --xlen=64 --merge-configs) || return 2
+    read -r VORTEX_NUM_CORES VORTEX_NUM_WARPS VORTEX_NUM_THREADS < <(
+      python3 - "$VORTEX_PATH/sw/VX_config.h" <<'PYCFG'
+import re, sys
+from pathlib import Path
+header = Path(sys.argv[1]).read_text()
+print(*(re.search(r"^#define VX_CFG_NUM_" + key + r" (\d+)$", header, re.M)[1]
+        for key in ("CORES", "WARPS", "THREADS")))
+PYCFG
+    )
+    ;;
+  *) echo "Expected base, wgmma or h100" >&2; return 2;;
 esac
 export VORTEX_PATH_TCU="$VORTEX_PATH" VORTEX_CONFIGS_TCU="$VORTEX_CONFIGS"
 export CUPBOP_BUILD_DIR="$ARTIFACT_ROOT/build/cupbop-$volvo_sdk-${2:-base}"
@@ -36,3 +54,4 @@ source "$CuPBoP_PATH/ci/rg-ci-setup-v3.sh"
 export LIBRARY_PATH="$HOME/vortex_tutorial_2026/sysdeps/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$HOME/vortex_tutorial_2026/sysdeps/lib"
 export VORTEX_SCHEDULE_FLAG=2 VORTEX_LOCALMEM_FLAG=1
+export CULIFTER_NVVM_RUNNER="${CULIFTER_NVVM_RUNNER-$CuPBoP_PATH/ci/culifter_simx/run.sh}"
