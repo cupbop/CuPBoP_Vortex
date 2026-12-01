@@ -2,18 +2,37 @@
 #include <cstdio>
 #include <cstdlib>
 
-// The same host launches either a verifier-checked NVVM test kernel or an
-// SM90a cubin containing the native DMMA.16816 instruction.
+// The same host verifies all three native Hopper K fragment widths.
+#ifndef HOPPER_MMA_K
+#define HOPPER_MMA_K 16
+#endif
 extern "C" __global__ void f64mma(const double *fragments, double *output) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   const double *v = fragments + threadIdx.x * 16;
   double *d = output + threadIdx.x * 4;
+#if HOPPER_MMA_K == 4
+  asm volatile(
+      "mma.sync.aligned.m16n8k4.row.col.f64.f64.f64.f64 "
+      "{%0,%1,%2,%3},{%4,%5},{%6},{%7,%8,%9,%10};"
+      : "=d"(d[0]), "=d"(d[1]), "=d"(d[2]), "=d"(d[3])
+      : "d"(v[0]), "d"(v[1]), "d"(v[2]), "d"(v[3]), "d"(v[4]), "d"(v[5]), "d"(v[6]));
+#elif HOPPER_MMA_K == 8
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f64.f64.f64.f64 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+      : "=d"(d[0]), "=d"(d[1]), "=d"(d[2]), "=d"(d[3])
+      : "d"(v[0]), "d"(v[1]), "d"(v[2]), "d"(v[3]), "d"(v[4]), "d"(v[5]), "d"(v[6]),
+        "d"(v[7]), "d"(v[8]), "d"(v[9]));
+#elif HOPPER_MMA_K == 16
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f64.f64.f64.f64 "
       "{%0,%1,%2,%3},{%4,%5,%6,%7,%8,%9,%10,%11},{%12,%13,%14,%15},{%16,%17,%18,%19};"
       : "=d"(d[0]), "=d"(d[1]), "=d"(d[2]), "=d"(d[3])
       : "d"(v[0]), "d"(v[1]), "d"(v[2]), "d"(v[3]), "d"(v[4]), "d"(v[5]), "d"(v[6]), "d"(v[7]),
         "d"(v[8]), "d"(v[9]), "d"(v[10]), "d"(v[11]), "d"(v[12]), "d"(v[13]), "d"(v[14]), "d"(v[15]));
+#else
+#error "Unsupported Hopper FP64 MMA K"
+#endif
 #endif
 }
 
