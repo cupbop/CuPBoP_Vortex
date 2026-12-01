@@ -2,7 +2,7 @@
 # Check standalone tensor maps and a packed CUDA parameter addressed by cvta.param.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-translator=$(realpath "${1:-${KERNEL_TRANSLATOR:-$repo/build/compilation/kernelTranslator}}")
+translator=$(realpath "${1:-${KERNEL_TRANSLATOR:-${CUPBOP_BUILD_DIR:-$repo/build}/compilation/kernelTranslator}}")
 llvm_bin=${2:-${LLVM_BIN:-}}
 if [[ -n $llvm_bin ]]; then
   llvm_bin=$(realpath "$llvm_bin")

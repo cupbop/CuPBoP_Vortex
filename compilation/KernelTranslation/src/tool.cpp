@@ -3329,7 +3329,9 @@ void replace_asm_call(llvm::Module *M) {
               bool wint = tensor_is_int8(wa);
               if (otk.size() != 4) werr = "unrecognized opcode";
               else if (tensor_is_f16ish(wa)) {
-                if (wb != wa || (wd != "f32" && !(sparse && wd == "f16" && wa == "f16")) || wK != (sparse ? 32 : 16) || wsat) werr = "f16/bf16 wgmma needs m64nNk16 .f32 with equal A/B types";
+                if (wb != wa || (wd != "f32" && !(sparse && wd == "f16" && wa == "f16")) || wK != (sparse ? 32 : 16) || wsat)
+                  werr = sparse ? "sparse WGMMA f16/bf16 requires K=32, matching A/B types and a supported accumulator"
+                                : "f16/bf16 wgmma needs m64nNk16 .f32 with equal A/B types";
                 wtag = wa + "f32"; ntrail = 4;
               } else if (wa == "tf32") {
                 if (wb != wa || wd != "f32" || wK != (sparse ? 16 : 8) || wsat) werr = "tf32 wgmma needs m64nNk8 .f32.tf32.tf32";

@@ -8,7 +8,7 @@ set -euo pipefail
 work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-sparse-mma.XXXXXXXX")
 echo "Sparse MMA regression artifacts: $work"
 mkdir -p "$work/examples"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$CuPBoP_PATH/examples/"{common.mk,v3_cell.mk,async_common.h} "$work/examples/"
 app="$work/examples/mma_sparse-$(basename "$work")"
 mkdir "$app"

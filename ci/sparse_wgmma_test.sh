@@ -10,7 +10,7 @@ set -euo pipefail
 work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-sparse-wgmma.XXXXXXXX")
 echo "Sparse WGMMA regression artifacts: $work"
 mkdir -p "$work/examples"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$CuPBoP_PATH/examples/"{common.mk,v3_cell.mk,async_common.h} "$work/examples/"
 
 source "$CuPBoP_PATH/ci/tf32_target.sh"

@@ -11,7 +11,7 @@ esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-tcgen05.XXXXXXXX")
 echo "TCGEN05 regression artifacts: $work"
 mkdir -p "$work/examples"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$CuPBoP_PATH/examples/"{common.mk,async_common.h,tcgen05_test.h,lift.mk,lift_d2h.c} "$work/examples/"
 
 run_case() (

@@ -6,7 +6,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-ldmatrix-native.XXXXXXXX")
 echo "Matrix regression artifacts: $work"
 app="$work/examples/ldmatrix_native-$(basename "$work")"
 mkdir -p "$app"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$CuPBoP_PATH/examples/"{common.mk,async_common.h,lift.mk,lift_d2h.c,ldmatrix_native} "$work/examples/"
 cp "$CuPBoP_PATH/examples/ldmatrix_native/"{Makefile,main.cu} "$app/"
 replay="$work/examples/lifted_ldmatrix_native-$(basename "$work")"
@@ -54,7 +54,7 @@ define ptx_kernel void @named(ptr addrspace(3) %src, ptr addrspace(3) %dst) {
 }
 IR
 "$LLVM_PREFIX/bin/llvm-as" input.ll -o input.bc
-TRITON_CUPBOP=0 CUPBOP_LIFT_OPT=0 "${KERNEL_TRANSLATOR:-$CuPBoP_PATH/build/compilation/kernelTranslator}" input.bc out.bc
+TRITON_CUPBOP=0 CUPBOP_LIFT_OPT=0 "${KERNEL_TRANSLATOR:-${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/compilation/kernelTranslator}" input.bc out.bc
 "$LLVM_PREFIX/bin/opt" -passes=verify -disable-output out.bc
 "$LLVM_PREFIX/bin/llvm-dis" out.bc -o output.ll
 grep -Eq 'call void @__cupbop_ldmatrix_m8n8_b16\(.*i32 4, i32 1,' output.ll

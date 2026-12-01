@@ -3,12 +3,12 @@
 # barrier. Both the CUDA program and the complete SM90a cubin publish real data.
 set -euo pipefail
 : "${CuPBoP_PATH:?}" "${LLVM_PREFIX:?}" "${VORTEX_PATH:?}"
-translator=${KERNEL_TRANSLATOR:-$CuPBoP_PATH/build/compilation/kernelTranslator}
+translator=${KERNEL_TRANSLATOR:-${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/compilation/kernelTranslator}
 bash "$CuPBoP_PATH/ci/execution_control_test.sh" "$translator" "$LLVM_PREFIX/bin"
 work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-execution-control.XXXXXXXX")
 echo "Execution control regression artifacts: $work"
 mkdir "$work/examples"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$CuPBoP_PATH/examples/"{common.mk,lift.mk,lift_d2h.c,async_common.h,execution_control} "$work/examples/"
 for example in execution_control lifted_execution_control; do
   app="$work/examples/$example-$(basename "$work")"

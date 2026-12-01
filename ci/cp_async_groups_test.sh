@@ -6,12 +6,12 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 example="$repo/examples/cp_async_groups"
 work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-cp-async.XXXXXXXX")
 echo "cp.async regression artifacts: $work"
-export LD_LIBRARY_PATH="$CuPBoP_PATH/build/runtime:$CuPBoP_PATH/build/runtime/threadPool:$VORTEX_PATH/sw/runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/runtime:${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/runtime/threadPool:$VORTEX_PATH/sw/runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export VORTEX_SCHEDULE_FLAG=2 VORTEX_LOCALMEM_FLAG=1
 unset CUPBOP_CP_ASYNC_COALESCED_DXA
 
 mkdir -p "$work/named" "$work/examples/groups" "$work/vortex/tests/regression"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$repo/examples/"{common.mk,lift.mk,lift_d2h.c} "$work/examples/"
 cp "$VORTEX_PATH/tests/regression/common.mk" "$work/vortex/tests/regression/"
 
@@ -66,7 +66,7 @@ fi
 
 cd "$work/named"
 "$LLVM_PREFIX/bin/llvm-as" "$example/ir/groups.ll" -o in.bc
-"$CuPBoP_PATH/build/compilation/kernelTranslator" in.bc out.bc
+"${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/compilation/kernelTranslator" in.bc out.bc
 "$LLVM_PREFIX/bin/opt" -passes=verify -disable-output out.bc
 "$LLVM_PREFIX/bin/llvm-dis" out.bc -o out.ll
 

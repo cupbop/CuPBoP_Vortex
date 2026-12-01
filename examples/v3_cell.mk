@@ -52,7 +52,7 @@ KERNEL_LIB := vortex2
 include ../common.mk
 
 VX_CFLAGS += -I$(CuPBoP_PATH)/runtime/include -I$(CuPBoP_PATH)/runtime/threadPool/include \
-             -I$(CuPBoP_PATH)/runtime/include/cuda_stub -I$(CuPBoP_PATH)/compilation/KernelTranslation/include
+             -I$(CuPBoP_PATH)/compilation/KernelTranslation/include
 VX_CFLAGS += -DXLEN_64 -DNUM_CORES=$(VORTEX_NUM_CORES) -DNUM_WARPS=$(VORTEX_NUM_WARPS) -DNUM_THREADS=$(VORTEX_NUM_THREADS)
 # CuPBoP's generated wrapper and device runtime are not warning-clean under Vortex's -Wall -Werror.
 VX_CFLAGS += -Wno-error -w -mllvm -disable-loop-idiom-all

@@ -25,7 +25,7 @@ export LIFT_RAW LIFT_BASE LIFT_ON
 run_row() { # name example sched hw input expect group covers [VAR=VALUE...]
   local name=$1 ex=$2 sch=$3 hw=$4 input=$5 expect=$6 group=$7 covers=$8; shift 8
   local d=examples/_lit_$name log=$LIFT_OUT/$name.log t0=$SECONDS s stage verdict rc r p passes skip=
-  for p in "$@"; do case $p in LIFT_NEEDS=*) grep -aq "${p#LIFT_NEEDS=}" build/compilation/kernelTranslator || skip="translator without ${p#LIFT_NEEDS=}" ;; esac; done
+  for p in "$@"; do case $p in LIFT_NEEDS=*) grep -aq "${p#LIFT_NEEDS=}" "${CUPBOP_BUILD_DIR:-build}/compilation/kernelTranslator" || skip="translator without ${p#LIFT_NEEDS=}" ;; esac; done
   [ "$hw" = mufu ] && case "$VORTEX_CONFIGS" in *MUFU*) ;; *) skip="SimX without MUFU" ;; esac
   if [ -n "$skip" ]; then printf "%-26s %-14s %-5s %-4s %-6s expect=%-5s SKIP (%s)\n" $name $ex $sch $hw $input $expect "$skip"; echo "$name,$ex,$sch,$hw,$input,$expect,$group,SKIP,-,0" >> $RES; return; fi
   rm -rf $d; cp -a examples/$ex $d; rm -f $d/lift_d2h.txt

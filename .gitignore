@@ -97,3 +97,4 @@ examples/_lit_*
 
 .cupbop-cuda-headers/
 .cupbop-translation-target
+.cupbop-cuda-selection

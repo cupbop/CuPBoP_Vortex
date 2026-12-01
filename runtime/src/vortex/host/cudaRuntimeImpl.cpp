@@ -2362,9 +2362,7 @@ cudaError_t cudaGetDeviceProperties(cudaDeviceProp *deviceProp, int device) {
     deviceProp->totalConstMem = 0;
     deviceProp->major = 0;
     deviceProp->minor = 0;
-    deviceProp->clockRate = 0;
     deviceProp->textureAlignment = 0;
-    deviceProp->deviceOverlap = false;
     deviceProp->multiProcessorCount = 0;
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 9000
     deviceProp->cooperativeLaunch = cupbop_supports_cooperative_launch();

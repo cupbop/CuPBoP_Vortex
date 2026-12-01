@@ -6,18 +6,26 @@ project(
 set(LIB_NAME vortexRuntime)
 set(CMAKE_VERBOSE_MAKEFILE ON)
 
-# compile threadPool implementation
-add_subdirectory(threadPool)
-
-# compile vortex runtime library
-# 공통 include (변수로 정리)
-# CUDA toolkit headers (dim3, cudaError_t, ...) or the bundled minimal stub when CUDA_PATH is unset
-if(DEFINED ENV{CUDA_PATH} AND EXISTS "$ENV{CUDA_PATH}/include/cuda_runtime.h")
-  set(CUPBOP_CUDA_INCLUDE "$ENV{CUDA_PATH}/include")
+# Bind the runtime and thread pool to the same selected Toolkit.
+if(DEFINED ENV{CUDA_PATH} AND NOT "$ENV{CUDA_PATH}" STREQUAL "")
+  get_filename_component(cuda_root "$ENV{CUDA_PATH}" REALPATH)
+  foreach(header cuda_runtime.h cuda.h driver_types.h)
+    if(NOT EXISTS "${cuda_root}/include/${header}")
+      message(FATAL_ERROR "CUDA_PATH is missing include/${header}: ${cuda_root}")
+    endif()
+  endforeach()
+  set(CUPBOP_CUDA_INCLUDE "${cuda_root}/include")
 else()
+  set(cuda_root "stub")
   set(CUPBOP_CUDA_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include/cuda_stub")
 endif()
+if(DEFINED CUPBOP_CONFIGURED_CUDA AND NOT cuda_root STREQUAL CUPBOP_CONFIGURED_CUDA)
+  message(FATAL_ERROR "CUDA_PATH changed in this build tree. Select a separate build directory.")
+endif()
+set(CUPBOP_CONFIGURED_CUDA "${cuda_root}" CACHE INTERNAL "CUDA runtime ABI")
+file(WRITE "${CMAKE_BINARY_DIR}/cupbop-cuda-root" "${cuda_root}\n")
 message(STATUS "CUDA include: ${CUPBOP_CUDA_INCLUDE}")
+add_subdirectory(threadPool)
 set(VORTEX_RUNTIME_INCLUDES
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/threadPool/include"

@@ -26,7 +26,8 @@ find examples/ -name "ci_output.txt" -delete 2>/dev/null
 find examples/ -name "Perf_counter_*.txt" -delete 2>/dev/null
 find examples/ -name "result_vortex.txt" -delete 2>/dev/null
 
-rm -rf build
+
+if [[ -z ${CUPBOP_BUILD_DIR:-} ]]; then rm -rf build; fi
 
 # CI_EXTRA_BINDS: additional apptainer bind paths (unset in CI; set when the workspace lives outside
 # /projects/ci-runners, e.g. for a local dry run of this script).
@@ -40,8 +41,8 @@ apptainer exec -B /projects/ci-runners/CuPBoP-Vortex/:/projects/ci-runners/CuPBo
     # (clang --cuda-device-only) and the host side; the cuda-header tarball of the 2.0 flow is not needed.
     # The host runtime is compiled with the VX_CFG_* flags of the SimX configuration (it sizes launches by them).
     XCFG=$(python3 $VORTEX_HOME/ci/gen_config.py --config=$VORTEX_HOME/VX_config.toml --cflags="$VORTEX_CONFIGS -DVX_CFG_XLEN=64")
-    mkdir -p $CuPBoP_PATH/build && cd $CuPBoP_PATH/build
-    cmake .. -DLLVM_CONFIG_PATH=$LLVM_CONFIG_PATH -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="$XCFG"
+    mkdir -p "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" && cd "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}"
+    cmake "$CuPBoP_PATH" -DLLVM_CONFIG_PATH=$LLVM_CONFIG_PATH -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="$XCFG"
     # Only the targets the examples need: `make all` also builds vortexRuntimeKernel, a 2.0-era target that compiles
     # cudaKernelImpl.cpp with the host clang (-mcmodel=medany); in 3.0 mode the regression cell compiles that file.
     make -j${SLURM_CPUS_PER_TASK:-4} kernelTranslator hostTranslator vortexRuntime ThreadPool

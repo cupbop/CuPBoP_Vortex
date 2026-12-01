@@ -7,11 +7,12 @@ set -euo pipefail
 : "${CuPBoP_PATH:?source the CuPBoP environment first}"
 : "${VORTEX_PATH:?select a Vortex build first}"
 : "${LLVM_PREFIX:?select the Vortex LLVM toolchain first}"
-bash "$CuPBoP_PATH/ci/wgmma_operand_test.sh" "$CuPBoP_PATH/build/compilation/kernelTranslator" "$LLVM_PREFIX/bin"
+bash "$CuPBoP_PATH/ci/wgmma_operand_test.sh" "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/compilation/kernelTranslator" "$LLVM_PREFIX/bin"
+KERNEL_TRANSLATOR="${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/compilation/kernelTranslator" bash "$CuPBoP_PATH/ci/mbarrier_offset_test.sh"
 work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-hopper.XXXXXXXX")
 echo "Hopper regression artifacts: $work"
 mkdir -p "$work/examples"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$CuPBoP_PATH/examples/"{common.mk,async_common.h} "$work/examples/"
 if [[ ${CUPBOP_HOPPER_LIFTED:-0} == 1 ]]; then
   : "${CUDA_PATH:?select a CUDA toolkit with SM90a support}"

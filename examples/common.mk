@@ -1,4 +1,5 @@
-KERNEL_TRANSLATOR ?= $(CuPBoP_PATH)/build/compilation/kernelTranslator
+CUPBOP_BUILD_DIR ?= $(CuPBoP_PATH)/build
+KERNEL_TRANSLATOR ?= $(CUPBOP_BUILD_DIR)/compilation/kernelTranslator
 # common.mk — Shared CuPBoP build pipeline for Vortex examples
 #
 # Usage in per-example Makefile:
@@ -43,7 +44,8 @@ VORTEX_NUM_WARPS   ?= 16
 VORTEX_NUM_THREADS ?= 32
 
 KERNEL          = $(basename $(notdir $(KERNEL_CU)))
-CUDA_PATH      ?= $(CuPBoP_PATH)/cuda-12.1
+# Default to the real Toolkit used to build the selected runtime.
+CUDA_PATH      ?= $(or $(filter-out stub,$(strip $(file <$(CUPBOP_BUILD_DIR)/cupbop-cuda-root))),$(wildcard /usr/local/cuda),$(CuPBoP_PATH)/cuda-12.1)
 
 export VORTEX_SCHEDULE_FLAG := $(SCHEDULE)
 export VORTEX_LOCALMEM_FLAG := $(LOCALMEM)
@@ -127,10 +129,10 @@ HOST_BC    ?= $(KERNEL)-host-x86_64-unknown-linux-gnu.bc
 EXTRA_OBJS = $(patsubst %.c,%.o,$(patsubst %.cpp,%.o,$(EXTRA_C_SRCS)))
 
 ifeq ($(VORTEX_VER),3)
-LD_LIB_PATH = ../../build/runtime/threadPool:$(VX3_RT_DIR):../../build/runtime
+LD_LIB_PATH = $(CUPBOP_BUILD_DIR)/runtime/threadPool:$(VX3_RT_DIR):$(CUPBOP_BUILD_DIR)/runtime
 HOST_VX_LIBDIRS = -L$(VX3_RT_DIR)
 else
-LD_LIB_PATH = ../../build/runtime/threadPool:$(VORTEX_PATH)/runtime:$(VORTEX_PATH)/runtime/lib:../../build/runtime
+LD_LIB_PATH = $(CUPBOP_BUILD_DIR)/runtime/threadPool:$(VORTEX_PATH)/runtime:$(VORTEX_PATH)/runtime/lib:$(CUPBOP_BUILD_DIR)/runtime
 HOST_VX_LIBDIRS = -L$(VORTEX_PATH)/runtime/ -L$(VORTEX_PATH)/runtime/lib/
 endif
 
@@ -181,7 +183,7 @@ run: build
 endif
 
 # ─── CUDA GPU golden reference ───────────────────────────────────────────────
-NVCC ?= nvcc
+NVCC ?= $(CUDA_PATH)/bin/nvcc
 
 EXTRA_NVCC_FLAGS ?=
 cuda-build: $(KERNEL_CU)
@@ -214,7 +216,7 @@ rebuild-ir:
 clean:
 	rm -f *.out *.o *.dump *.log *.ll *.bc *.elf *.vxbin *.bin
 	rm -f .cupbop-translation-target .cupbop-live-cta-barrier
-	rm -rf .cupbop-cuda-headers
+	rm -rf .cupbop-cuda-headers .cupbop-cuda-selection
 	rm -f *.cui *.cubin *.fatbin *.s
 	rm -f lookup.txt lookup_global_symbols.txt
 	rm -f kernel_wrapper.cpp ci_output.txt ci_status_*.txt cupbop_cluster_dims.txt cupbop_async_kernels.txt cupbop_cp_async_dxa.txt cupbop_raw_multicast.txt cupbop_kabi.txt cupbop_dyn_stack.txt cupbop_byval_args.txt cupbop_lmem_stack.txt cupbop_launch_fix.txt
@@ -234,17 +236,22 @@ ifeq ($(VORTEX_VER),3)
 # With -nocudalib this clang no longer reports the SDK version, which would select the pre-CUDA-9
 # cudaConfigureCall launch API; -target-sdk-version keeps __cudaPushCallConfiguration.
 # DEVICE_BC_SRC: the examples/lift.mk examples have their device bitcode from a lifted IR file and use this one at most for the source kernels of the program.
+CUDA_SELECTION := .cupbop-cuda-selection
 CUDA_OVERLAY := .cupbop-cuda-headers/overlay.json
-$(CUDA_OVERLAY): $(CuPBoP_PATH)/compilation/cuda_header_overlay.py $(wildcard $(CUDA_PATH)/include/cuda/std/barrier $(CUDA_PATH)/include/cuda.h $(CUDA_PATH)/include/cooperative_groups.h)
-	python3 $< "$(CUDA_PATH)" "$@"
+.PHONY: check-cuda-installation
+.cupbop-cuda-selection: check-cuda-installation
+	@root=$$(realpath -e "$(CUDA_PATH)") && test "$$root" = "$$(cat "$(CUPBOP_BUILD_DIR)/cupbop-cuda-root")" || { echo 'CUDA_PATH differs from the configured runtime Toolkit' >&2; exit 1; }
+	@selection='$(realpath $(CUDA_PATH)) $(realpath $(LLVM_BIN)/clang++) $(realpath $(CUPBOP_BUILD_DIR))'; if [ "$$selection" != "$$(cat $@ 2>/dev/null)" ]; then echo "$$selection" > $@; fi
+$(CUDA_OVERLAY): $(CuPBoP_PATH)/compilation/cuda_header_overlay.py .cupbop-cuda-selection $(wildcard $(CUDA_PATH)/include/cuda/std/barrier $(CUDA_PATH)/include/cuda.h $(CUDA_PATH)/include/cooperative_groups.h)
+	python3 $< "$(CUDA_PATH)" "$@" "$(LLVM_BIN)/clang++"
 $(DEVICE_BC_SRC): $(KERNEL_CU) $(CuPBoP_PATH)/runtime/include/cupbop_cluster_dims.h $(CUDA_OVERLAY)
 	@echo "--- Generate device bitcode (clang --cuda-device-only)"
-	$(LLVM_BIN)/clang++ -O0 -g -std=c++11 -ivfsoverlay $(CUDA_OVERLAY) $(EXTRA_CLANG_FLAGS) -D_CG_CLUSTER_INTRINSICS_AVAILABLE -include $(CuPBoP_PATH)/runtime/include/cupbop_cluster_dims.h -DVORTEX_SCHE=$(SCHEDULE) \
-		-x cuda --cuda-path=$(CUDA_PATH) --cuda-gpu-arch=$(CUDA_GPU_ARCH) --cuda-device-only -nocudalib -Xclang -target-sdk-version=12.1 \
+	$(LLVM_BIN)/clang++ -O0 -g @.cupbop-cuda-headers/frontend.rsp -ivfsoverlay $(CUDA_OVERLAY) $(EXTRA_CLANG_FLAGS) -D_CG_CLUSTER_INTRINSICS_AVAILABLE -include $(CuPBoP_PATH)/runtime/include/cupbop_cluster_dims.h -DVORTEX_SCHE=$(SCHEDULE) \
+		-x cuda --cuda-path=$(CUDA_PATH) --cuda-gpu-arch=$(CUDA_GPU_ARCH) --cuda-device-only -nocudalib \
 		-emit-llvm -c ./$(KERNEL_CU) -o $@
 $(HOST_BC): $(KERNEL_CU) $(CuPBoP_PATH)/runtime/include/cupbop_cluster_dims.h $(CUDA_OVERLAY)
 	@echo "--- Generate host bitcode (clang --cuda-host-only)"
-	$(LLVM_BIN)/clang++ -O0 -g -std=c++11 -ivfsoverlay $(CUDA_OVERLAY) $(EXTRA_CLANG_FLAGS) -D_CG_CLUSTER_INTRINSICS_AVAILABLE -include $(CuPBoP_PATH)/runtime/include/cupbop_cluster_dims.h -DVORTEX_SCHE=$(SCHEDULE) \
+	$(LLVM_BIN)/clang++ -O0 -g @.cupbop-cuda-headers/frontend.rsp -ivfsoverlay $(CUDA_OVERLAY) $(EXTRA_CLANG_FLAGS) -D_CG_CLUSTER_INTRINSICS_AVAILABLE -include $(CuPBoP_PATH)/runtime/include/cupbop_cluster_dims.h -DVORTEX_SCHE=$(SCHEDULE) \
 		-x cuda --cuda-path=$(CUDA_PATH) --cuda-host-only --sysroot=/ --target=x86_64-linux-gnu \
 		-emit-llvm -c ./$(KERNEL_CU) -o $@
 else
@@ -252,7 +259,7 @@ $(DEVICE_BC): $(KERNEL_CU)
 	@echo "--- Generate bitcode files for host and device"
 	$(LLVM_BIN)/clang++ -O0 -g -std=c++11 $(EXTRA_CLANG_FLAGS) -D_CG_CLUSTER_INTRINSICS_AVAILABLE -include $(CuPBoP_PATH)/runtime/include/cupbop_cluster_dims.h -DVORTEX_SCHE=$(SCHEDULE) \
 		./$(KERNEL_CU) --sysroot=/ --target=x86_64-linux-gnu \
-		-L$(CUDA_PATH)/lib64 --cuda-gpu-arch=$(CUDA_GPU_ARCH) \
+		--cuda-path=$(CUDA_PATH) -L$(CUDA_PATH)/lib64 --cuda-gpu-arch=$(CUDA_GPU_ARCH) \
 		-lcudart_static -ldl -lrt -pthread -save-temps -v 2>&1 || true
 
 $(HOST_BC): $(DEVICE_BC)
@@ -277,20 +284,20 @@ else
 MULTI_OUTPUT_RULE := :
 .NOTPARALLEL:
 endif
-kernel.bc kernel_wrapper.cpp kernel_meta.log $(MULTI_OUTPUT_RULE) $(DEVICE_BC) $(KERNEL_TRANSLATOR) $(TARGET_SETTING)
+kernel.bc kernel_wrapper.cpp kernel_meta.log $(MULTI_OUTPUT_RULE) $(DEVICE_BC) $(KERNEL_TRANSLATOR) $(TARGET_SETTING) $(CUDA_SELECTION)
 	@echo "--- Translate kernel bitcode"
 	$(KERNEL_TRANSLATOR) $< kernel.bc
-	llvm-dis kernel.bc
+	$(LLVM_BIN)/llvm-dis kernel.bc
 
 # ─── Step 3: hostTranslator -> host.bc -> host.o ─────────────────────────────
 # hostTranslator reads kernel_meta.log (generated by kernelTranslator)
-host.bc: $(HOST_BC) kernel_meta.log
+host.bc: $(HOST_BC) kernel_meta.log $(CUPBOP_BUILD_DIR)/compilation/hostTranslator
 	@echo "--- Translate host bitcode"
-	$(CuPBoP_PATH)/build/compilation/hostTranslator $< $@
-	llvm-dis $@
+	$(CUPBOP_BUILD_DIR)/compilation/hostTranslator $< $@
+	$(LLVM_BIN)/llvm-dis $@
 
 host.o: host.bc
-	llc --relocation-model=pic --filetype=obj $< -o $@
+	$(LLVM_BIN)/llc --relocation-model=pic --filetype=obj $< -o $@
 
 # ─── Step 4: Extra C sources ─────────────────────────────────────────────────
 %.o: %.c
@@ -357,10 +364,10 @@ kernel.dump: kernel.elf
 endif
 
 # ─── Step 9: host.out ────────────────────────────────────────────────────────
-host.out: host.o $(EXTRA_OBJS) kernel.vxbin lookup_global_symbols.txt
+host.out: host.o $(EXTRA_OBJS) kernel.vxbin lookup_global_symbols.txt $(CUPBOP_BUILD_DIR)/runtime/libvortexRuntime.so $(CUPBOP_BUILD_DIR)/runtime/threadPool/libThreadPool.so
 	@echo "--- Linking host.out"
 	g++ -g -O0 -Wall \
-		-L../../build/runtime -L../../build/runtime/threadPool \
+		-L$(CUPBOP_BUILD_DIR)/runtime -L$(CUPBOP_BUILD_DIR)/runtime/threadPool \
 		$(HOST_VX_LIBDIRS) -I$(VORTEX_PATH)/kernel/include \
 		-o $@ -fPIE -pie \
 		host.o $(EXTRA_OBJS) $(HOST_BLAS_LIBS) \

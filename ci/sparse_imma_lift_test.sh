@@ -10,7 +10,7 @@ set -euo pipefail
 work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-sparse-warp-lift.XXXXXXXX")
 echo "Sparse warp MMA lift regression artifacts: $work"
 mkdir -p "$work/examples"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$CuPBoP_PATH/examples/"{common.mk,v3_cell.mk,async_common.h} "$work/examples/"
 
 int4="$CULIFTER_HOME/test/sm90_synth/imma_sp_s4_k64"

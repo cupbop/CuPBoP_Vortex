@@ -3,7 +3,7 @@
 # Usage: ci/p2c_fold_guard_test.sh [kernelTranslator] [LLVM bin directory]
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-translator=${1:-${KERNEL_TRANSLATOR:-$repo/build/compilation/kernelTranslator}}
+translator=${1:-${KERNEL_TRANSLATOR:-${CUPBOP_BUILD_DIR:-$repo/build}/compilation/kernelTranslator}}
 llvm_bin=${2:-${LLVM_BIN:-}}
 translator=$(realpath "$translator")
 if [[ -n $llvm_bin ]]; then

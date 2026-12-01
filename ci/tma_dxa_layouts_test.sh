@@ -8,11 +8,11 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-dxa-layouts.XXXXXXXX")
 echo "DXA regression artifacts: $work"
 mkdir -p "$work/examples" "$work/vortex/tests/regression"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$repo/examples/"{common.mk,async_common.h} "$work/examples/"
 cp "$VORTEX_PATH/tests/regression/common.mk" "$work/vortex/tests/regression/"
 
-export LD_LIBRARY_PATH="$CuPBoP_PATH/build/runtime:$CuPBoP_PATH/build/runtime/threadPool:$VORTEX_PATH/sw/runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/runtime:${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/runtime/threadPool:$VORTEX_PATH/sw/runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export VORTEX_SCHEDULE_FLAG=2 VORTEX_LOCALMEM_FLAG=1
 
 run_test() (

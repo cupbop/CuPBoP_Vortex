@@ -12,7 +12,7 @@ replay_args=("$@")
 work=$(mktemp -d "${TMPDIR:-/tmp}/cluster-cancel-lift.XXXXXXXX")
 echo "Cluster cancellation regression artifacts: $work"
 mkdir "$work/examples"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$CuPBoP_PATH/examples/"{common.mk,v3_cell.mk} "$work/examples/"
 export VORTEX_DRIVER=simx VORTEX_SCHEDULE_FLAG=2 VORTEX_LOCALMEM_FLAG=1
 export LD_LIBRARY_PATH="$work/build/runtime/threadPool:$VORTEX_PATH/sw/runtime:$work/build/runtime:${LD_LIBRARY_PATH:-}"
@@ -24,8 +24,8 @@ run_case() (
   src="$CuPBoP_PATH/examples/cluster_cancel"
   cp "$src/replay.cu" .
   cpp -P -DMULTICAST="$multicast" -DCLUSTER_TARGET="$arch" "$src/probe.ptx" > probe.ptx
-  "${PTXAS:-ptxas}" -arch="$arch" probe.ptx -o probe.cubin
-  "${CUOBJDUMP:-cuobjdump}" -sass probe.cubin > probe.sass
+  "${PTXAS:-${CUDA_PATH:+$CUDA_PATH/bin/}ptxas}" -arch="$arch" probe.ptx -o probe.cubin
+  "${CUOBJDUMP:-${CUDA_PATH:+$CUDA_PATH/bin/}cuobjdump}" -sass probe.cubin > probe.sass
   scope=SELFCAST
   if (( multicast )); then scope=BROADCAST; fi
   grep -F "UGETNEXTWORKID.$scope" probe.sass

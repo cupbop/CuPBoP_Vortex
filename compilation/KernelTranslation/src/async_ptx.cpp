@@ -22,6 +22,7 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/ValueHandle.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -3590,6 +3591,42 @@ void fuse_mx_scale_copies(Module *M) {
   }
 }
 
+// ptxas may predicate a shared offset and then strip the CTA rank bits.
+// Preserve the correlation between the two arms when the final mask makes
+// both offsets constant. A genuinely computed index keeps the array path.
+struct SelectedBits {
+  Value *condition;
+  KnownBits ifTrue, ifFalse;
+};
+
+static std::optional<SelectedBits> selectedOffsetBits(Value *V, const DataLayout &DL, unsigned depth = 0) {
+  auto *I = dyn_cast<Instruction>(V);
+  if (!I || !V->getType()->isIntegerTy() || depth == 8) return std::nullopt;
+  if (auto *S = dyn_cast<SelectInst>(I))
+    return SelectedBits{S->getCondition(), computeKnownBits(S->getTrueValue(), DL),
+                        computeKnownBits(S->getFalseValue(), DL)};
+  unsigned op = I->getOpcode();
+  if (op == Instruction::ZExt || op == Instruction::SExt || op == Instruction::Trunc) {
+    auto bits = selectedOffsetBits(I->getOperand(0), DL, depth + 1);
+    if (bits) {
+      unsigned width = V->getType()->getIntegerBitWidth();
+      for (auto *arm : {&bits->ifTrue, &bits->ifFalse})
+        *arm = op == Instruction::SExt ? arm->sext(width) : arm->zextOrTrunc(width);
+    }
+    return bits;
+  }
+  if (op != Instruction::And && op != Instruction::Or) return std::nullopt;
+  auto *mask = dyn_cast<ConstantInt>(I->getOperand(1));
+  if (!mask) return std::nullopt;
+  auto bits = selectedOffsetBits(I->getOperand(0), DL, depth + 1);
+  if (bits) {
+    auto constant = KnownBits::makeConstant(mask->getValue());
+    for (auto *arm : {&bits->ifTrue, &bits->ifFalse})
+      *arm = op == Instruction::And ? (*arm & constant) : (*arm | constant);
+  }
+  return bits;
+}
+
 void finalize_mbarrier_ids(Module *M) {
 #ifdef VX_CFG_NUM_BARRIERS
   const unsigned num_barriers = VX_CFG_NUM_BARRIERS;
@@ -3615,19 +3652,37 @@ void finalize_mbarrier_ids(Module *M) {
     fail_at(inits[0], "mbarriers together with a named barrier / DXA barrier whose id is not a constant: cannot "
                       "allocate distinct Vortex barrier numbers");
   const DataLayout &DL = M->getDataLayout();
-  struct Obj { GlobalVariable *G; int64_t off; bool dyn; };
+  struct Obj { GlobalVariable *G; int64_t off, alternate; Value *condition; bool dyn; };
   // the __shared__ variable an mbarrier address points into, and the offset (dyn: a computed one); G null when not found
   auto objOf = [&](Value *P) -> Obj {
-    int64_t off = 0;
+    int64_t off = 0, alternate = 0;
+    Value *condition = nullptr;
     bool dyn = false;
     GlobalVariable *G = nullptr;
     for (int guard = 0; guard < 64 && P; ++guard) {
       P = P->stripPointerCasts();
       if ((G = dyn_cast<GlobalVariable>(P))) break;
       if (auto *GEP = dyn_cast<GEPOperator>(P)) {
-        APInt o(64, 0);
-        if (GEP->accumulateConstantOffset(DL, o)) off += o.getSExtValue();
-        else dyn = true;
+        unsigned width = DL.getIndexSizeInBits(GEP->getPointerAddressSpace());
+        SmallMapVector<Value *, APInt, 4> indices;
+        APInt base(width, 0);
+        if (!GEP->collectOffset(DL, width, indices, base)) {
+          dyn = true;
+        } else {
+          off += base.getSExtValue();
+          alternate += base.getSExtValue();
+          for (auto &[index, stride] : indices) {
+            auto bits = selectedOffsetBits(index, DL);
+            if (!bits || !bits->ifTrue.isConstant() || !bits->ifFalse.isConstant() ||
+                (condition && condition != bits->condition)) {
+              dyn = true;
+              break;
+            }
+            condition = bits->condition;
+            off += (bits->ifTrue.getConstant().sextOrTrunc(width) * stride).getSExtValue();
+            alternate += (bits->ifFalse.getConstant().sextOrTrunc(width) * stride).getSExtValue();
+          }
+        }
         P = GEP->getPointerOperand();
         continue;
       }
@@ -3636,7 +3691,7 @@ void finalize_mbarrier_ids(Module *M) {
       break;
     }
     if (G && G->getAddressSpace() != 3) G = nullptr;
-    return {G, off, dyn};
+    return {G, off, alternate, condition, dyn};
   };
   std::vector<Obj> objs;
   for (auto *C : inits) {
@@ -3708,15 +3763,20 @@ void finalize_mbarrier_ids(Module *M) {
       Value *d = B.CreateSub(B.CreatePtrToInt(P, I64), B.CreatePtrToInt(base, I64));
       id = B.CreateAdd(B.CreateTrunc(B.CreateLShr(d, 3), I32), ConstantInt::get(I32, rangeBase[o.G]), "mbar_id");
     } else {
-      auto key = std::make_pair(o.G, o.off);
-      if (!constId.count(key)) {
-        constId[key] = take(C, 1);
-        summary += " " + o.G->getName().str() + "+" + std::to_string(o.off) + "->" + std::to_string(constId[key]);
-      }
-      id = ConstantInt::get(I32, constId[key]);
+      auto idAt = [&](int64_t offset) {
+        auto key = std::make_pair(o.G, offset);
+        if (!constId.count(key)) {
+          constId[key] = take(C, 1);
+          summary += " " + o.G->getName().str() + "+" + std::to_string(offset) + "->" + std::to_string(constId[key]);
+        }
+        idOf[{C->getFunction(), o.G, offset}] = constId[key];
+        return ConstantInt::get(I32, constId[key]);
+      };
+      id = idAt(o.off);
+      if (o.condition && o.off != o.alternate)
+        id = IRBuilder<>(C).CreateSelect(o.condition, id, idAt(o.alternate), "mbar_id");
     }
     C->setArgOperand(2, id);
-    if (!anyDyn[o.G]) idOf[{C->getFunction(), o.G, o.off}] = cast<ConstantInt>(id)->getZExtValue();
   }
   // a queued TMA load on a constant mbarrier of its own kernel learns the number, so that it does not read the record for it
   unsigned nKnown = 0;
@@ -3726,7 +3786,7 @@ void finalize_mbarrier_ids(Module *M) {
         if (auto *C = dyn_cast<CallInst>(&I))
           if (tmaStatic() && C->getCalledFunction() && C->getCalledFunction()->getName() == kTmaLoadQi) {
             Obj o = objOf(C->getArgOperand(6));
-            auto it = o.G && !o.dyn ? idOf.find({&F, o.G, o.off}) : idOf.end();
+            auto it = o.G && !o.dyn && (!o.condition || o.off == o.alternate) ? idOf.find({&F, o.G, o.off}) : idOf.end();
             if (it != idOf.end()) { C->setArgOperand(2, ConstantInt::get(I32, it->second)); nKnown++; }
           }
   if (nKnown) summary += " (" + std::to_string(nKnown) + " queued TMA loads with a known number)";

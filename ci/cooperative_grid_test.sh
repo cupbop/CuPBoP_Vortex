@@ -7,7 +7,7 @@ set -euo pipefail
 work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-grid.XXXXXXXX")
 echo "Cooperative grid logs: $work"
 mkdir "$work/examples"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$CuPBoP_PATH/examples/"{common.mk,lift.mk,lift_d2h.c} "$work/examples/"
 export VORTEX_SCHEDULE_FLAG=2 VORTEX_LOCALMEM_FLAG=1 VORTEX_CP_POLL_TIMEOUT_S=${VORTEX_CP_POLL_TIMEOUT_S:-60}
 variants=(source)

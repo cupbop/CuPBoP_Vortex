@@ -9,7 +9,7 @@ export CUPBOP_TMA_DXA=0 CUPBOP_CP_ASYNC_COALESCED_DXA=0
 work=$(mktemp -d "${TMPDIR:-/tmp}/cupbop-cluster-api.XXXXXXXX")
 echo "Regression logs: $work"
 mkdir "$work/examples"
-ln -s "$CuPBoP_PATH/build" "$work/build"
+ln -s "${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}" "$work/build"
 ln -s "$CuPBoP_PATH/examples/"{common.mk,async_common.h} "$work/examples/"
 run() (
   local name=$1 tag=$2 flags=${3:-} arch=${4:-sm_90}

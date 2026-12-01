@@ -7,7 +7,7 @@
 # Rows: lifted kernels that exercise the lift optimisation, and source examples the translator itself once moved on (examples/lift_* raw input; dotproduct, sgemm device bitcode).
 # Prints one line per row and schedule; exits 1 unless every row gives one hash in every run and no translation fails.
 set -u
-RUNS=${DET_RUNS:-3} PAR=${PAR:-8}; KT=$(readlink -f ${KT:-build/compilation/kernelTranslator}); OUT=$(readlink -m ${DET_OUT:-ci/logs_v3/determinism_${SLURM_JOB_ID:-manual}}); mkdir -p $OUT
+RUNS=${DET_RUNS:-3} PAR=${PAR:-8}; KT=$(readlink -f ${KT:-${CUPBOP_BUILD_DIR:-build}/compilation/kernelTranslator}); OUT=$(readlink -m ${DET_OUT:-ci/logs_v3/determinism_${SLURM_JOB_ID:-manual}}); mkdir -p $OUT
 gcc -shared -fPIC -O2 -w -o $OUT/shufmalloc.so ci/shufmalloc.c -ldl -lpthread || { echo "shufmalloc build failed"; exit 1; }
 for e in lift_g32 lift_hgemm lift_sdot lift_strsm; do xz -dc examples/$e/raw.ll.xz > $OUT/$e.ll || exit 1; done
 for e in dotproduct sgemm; do d=examples/_det_$e; rm -rf $d; cp -a examples/$e $d

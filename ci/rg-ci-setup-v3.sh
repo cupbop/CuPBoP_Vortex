@@ -43,7 +43,7 @@ export VORTEX_NUM_CORES=${VORTEX_NUM_CORES:-4}
 export VORTEX_NUM_WARPS=${VORTEX_NUM_WARPS:-16}
 export VORTEX_NUM_THREADS=${VORTEX_NUM_THREADS:-32}
 export PATH=$LLVM_VORTEX/bin:$PATH
-export LD_LIBRARY_PATH=$CuPBoP_PATH/build/runtime:$CuPBoP_PATH/build/runtime/threadPool:$VORTEX_PATH/sw/runtime:$LLVM_VORTEX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export LD_LIBRARY_PATH=${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/runtime:${CUPBOP_BUILD_DIR:-$CuPBoP_PATH/build}/runtime/threadPool:$VORTEX_PATH/sw/runtime:$LLVM_VORTEX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export CC=gcc
 export CXX=g++
 # The Vortex build dirs under VORTEX_HOME are shared between the runner account and the maintainers who install or
@@ -54,14 +54,14 @@ umask 002
 # Refresh the configured Makefiles and let make check source dependencies even
 # when the VX_CFG flags match. Multiple CI jobs can share this build directory.
 cupbop_v3_ensure_simx() (
-  local bdir=$1 cfg=$2 jobs=${SLURM_CPUS_PER_TASK:-8}
+  local bdir=$1 cfg=$2 jobs=${CUPBOP_SIMX_JOBS:-${SLURM_CPUS_PER_TASK:-8}}
   mkdir -p "$bdir" && cd "$bdir" || return 1
   exec 9>.cupbop_simx_build.lock
   flock -x 9 || return 1
   local mark=.cupbop_simx_configs log=cupbop_simx_build.log
   export CONFIGS="$cfg"
   {
-    "$VORTEX_HOME/configure" --xlen=64 --tooldir="$TOOLDIR" &&
+    "$(realpath "$VORTEX_HOME/configure")" --xlen=64 --tooldir="$TOOLDIR" &&
     if [ ! -f "$mark" ] || [ "$(cat "$mark")" != "$cfg" ]; then
       rm -f "$mark" && make -C sim/simx clean && make -C sw/runtime/simx clean
     fi &&
