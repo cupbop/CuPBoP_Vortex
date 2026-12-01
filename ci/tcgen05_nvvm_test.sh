@@ -129,5 +129,52 @@ IR
   fi
   grep -Eq 'ashift requires column TMEM A|invalid or repeated TCGEN MMA collector mode' invalid.log
 done
+# The B100 profile has a column allocator but eight issue slices/TCU blocks.
+# Its RV64 runtime provides the single-CTA signed software tile and load.
+cat > geometry.ll <<'IR'
+target triple = "nvptx64-nvidia-cuda"
+define ptx_kernel void @geometry(ptr addrspace(3) %slot, i32 %dest, i64 %a, i64 %b, ptr addrspace(1) %out) {
+  call void asm sideeffect "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$0], 512;", "l,~{memory}"(ptr addrspace(3) %slot)
+  call void asm sideeffect "{ .reg .pred p; setp.ne.u32 p, 0, 0; tcgen05.mma.cta_group::1.kind::i8 [$0], $1, $2, 0x084004a0, p; }", "r,l,l,~{memory}"(i32 %dest, i64 %a, i64 %b)
+  %v = call {i32, i32} asm sideeffect "tcgen05.ld.sync.aligned.32x32b.x2.b32 {$0,$1}, [$2];", "=r,=r,r,~{memory}"(i32 %dest)
+  %word = extractvalue {i32, i32} %v, 0
+  store i32 %word, ptr addrspace(1) %out
+  call void asm sideeffect "tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, 512;", "r,~{memory}"(i32 %dest)
+  ret void
+}
+
+define ptx_kernel void @narrow_alloc(ptr addrspace(3) %slot) {
+  call void asm sideeffect "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$0], 32;", "l,~{memory}"(ptr addrspace(3) %slot)
+  %base = load volatile i32, ptr addrspace(3) %slot
+  call void asm sideeffect "tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, 32;", "r,~{memory}"(i32 %base)
+  ret void
+}
+IR
+"$llvm_bin/llvm-as" geometry.ll -o geometry.bc
+check_geometry() {
+  local expected=$1 flags=$2
+  VORTEX_CONFIGS="$VORTEX_CONFIGS $flags" "$translator" geometry.bc geometry-out.bc > geometry.log 2>&1 || { cat geometry.log; exit 1; }
+  "$llvm_bin/opt" -passes=verify -disable-output geometry-out.bc
+  "$llvm_bin/llvm-dis" geometry-out.bc -o geometry-out.ll
+  grep -Fq 'call void @__cupbop_column_alloc(' geometry-out.ll
+  grep -Fq 'call void @__cupbop_column_free(' geometry-out.ll
+  if [[ $expected == tile ]]; then
+    grep -Fq 'call void @__cupbop_column_mma(' geometry-out.ll
+    grep -Fq '@__cupbop_column_ld32(' geometry-out.ll
+  else
+    grep -Fq 'call void @__cupbop_tmem_mma_s8_128x256x32(' geometry-out.ll
+    grep -Fq '@__cupbop_tmem_ld32(' geometry-out.ll
+    if grep -Eq '@__cupbop_column_(scratch|mma|ld32)' geometry-out.ll; then exit 1; fi
+  fi
+}
+check_geometry tile '-DVX_CFG_NUM_WARPS=64 -DVX_CFG_ISSUE_WIDTH=4'
+check_geometry software '-DVX_CFG_NUM_WARPS=64 -DVX_CFG_ISSUE_WIDTH=8'
+check_geometry software '-DVX_CFG_ISSUE_WIDTH=4 -DVX_CFG_NUM_TCU_BLOCKS=8'
+check_geometry software '-DVX_CFG_NUM_WARPS=16'
+if VORTEX_CONFIGS="$VORTEX_CONFIGS -DVX_CFG_ISSUE_WIDTH=8" "$translator" copies.bc invalid.bc > geometry-pair.log 2>&1; then
+  echo 'Unsupported column copy/pair unexpectedly translated on eight-issue hardware' >&2
+  exit 1
+fi
+grep -Eq 'CTA-pair column TMEM requires|unsupported TCGEN form:' geometry-pair.log
 python3 "$tf32_test" "$translator" "$llvm_bin"
 echo 'Named TCGEN05 MMA shared, sparse tensor, block-scale, collectors, ashift and diagnostics passed'

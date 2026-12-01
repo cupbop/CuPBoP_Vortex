@@ -1,6 +1,10 @@
 // SM100 instruction descriptor rules used by the translator for constants
 // and by the issuing lane for descriptors supplied by the kernel.
 #pragma once
+
+// The column copy/MMA/readback helpers pair the four 16-row TCU blocks.
+#define CUPBOP_TCGEN_COLUMN_TILE_SUPPORTED(threads, issue, blocks) \
+  ((threads) == 32 && (issue) == 4 && (blocks) == 4)
 namespace cupbop_tcgen05 {
 enum class Kind : unsigned { F16, TF32, F8F6F4, I8, MXF8F6F4, MXF4, MXF4NVF4, LegacyI8 };
 enum Feature : unsigned { Fp16 = 1, Tf32 = 2, Int8 = 4, Mx = 8, Fp8 = 16, Fp4 = 32, MxFp4 = 64, NvFp4 = 128 };

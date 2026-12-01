@@ -18,7 +18,7 @@ static inline uint32_t __cupbop_f32_to_f16_rne(float);
 #ifdef VX_CFG_TCU_TMEM_COLUMN_ENABLE
 // At NT=32 a block has 16 physical rows. Pair two 16-column panels
 // for the lower/upper halves of a CUDA warp's 32 logical rows.
-#if VX_CFG_NUM_THREADS == 32 && VX_CFG_NUM_TCU_BLOCKS == 4 && VX_CFG_ISSUE_WIDTH == 4
+#if CUPBOP_TCGEN_COLUMN_TILE_SUPPORTED(VX_CFG_NUM_THREADS, VX_CFG_ISSUE_WIDTH, VX_CFG_NUM_TCU_BLOCKS)
 #define CUPBOP_COLUMN_TILE
 constexpr unsigned cupbop_column_ratio = 2;
 #else

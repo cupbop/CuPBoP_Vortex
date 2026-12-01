@@ -23,6 +23,7 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Support/KnownBits.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -36,6 +37,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -57,6 +59,34 @@ const uint32_t kTxqN = 4, kTxqEntrySize = 48;
 int schedule() {
   const char *e = std::getenv("VORTEX_SCHEDULE_FLAG");
   return e ? std::atoi(e) : 0;
+}
+
+// VORTEX_CONFIGS contains the explicit target overrides; Vortex defaults its
+// TCU block count to the selected issue width. Older translator-only users
+// requested the four-block column tile with the feature flag alone.
+bool columnTileGeometry(const char *config) {
+  unsigned threads = getVirtGeom().nt;
+  std::optional<unsigned> warps, issue, blocks;
+  std::istringstream flags(config);
+  for (std::string token; flags >> token;) {
+    const auto [name, value] = StringRef(token).split('=');
+    if (name != "-DVX_CFG_NUM_THREADS" && name != "-DVX_CFG_NUM_WARPS" &&
+        name != "-DVX_CFG_ISSUE_WIDTH" &&
+        name != "-DVX_CFG_NUM_TCU_BLOCKS") continue;
+    if (name == "-DVX_CFG_NUM_TCU_BLOCKS" && value == "VX_CFG_ISSUE_WIDTH") {
+      blocks.reset();
+      continue;
+    }
+    unsigned number;
+    if (value.rtrim("uUlL").getAsInteger(0, number) || !number) return false;
+    if (name == "-DVX_CFG_NUM_THREADS") threads = number;
+    else if (name == "-DVX_CFG_NUM_WARPS") warps = number;
+    else if (name == "-DVX_CFG_ISSUE_WIDTH") issue = number;
+    else blocks = number;
+  }
+  // VX_config.toml derives the issue width from warps when it is not overridden.
+  unsigned width = issue.value_or(warps ? PowerOf2Ceil(divideCeil(*warps, 16u)) : 4u);
+  return CUPBOP_TCGEN_COLUMN_TILE_SUPPORTED(threads, width, blocks.value_or(width));
 }
 
 bool tensorMapScope(StringRef scope) {
@@ -1034,8 +1064,11 @@ struct AsmLowering {
   void lowerTcgen(const Stmt &s, Value *pred) {
     needWarps();
     const bool pair = s.has("cta_group::2");
-    const bool column = std::getenv("VORTEX_CONFIGS") &&
-                        vortexConfigHasFlag("-DVX_CFG_TCU_TMEM_COLUMN_ENABLE");
+    const char *config = std::getenv("VORTEX_CONFIGS");
+    const bool columnEngine = config && vortexConfigHasFlag("-DVX_CFG_TCU_TMEM_COLUMN_ENABLE");
+    const bool column = columnEngine && columnTileGeometry(config);
+    if (pair && columnEngine && !column)
+      fail("CTA-pair column TMEM requires 32 threads, issue width 4 and four TCU blocks");
 
     auto needColumnOperands = [&]() {
       if (S.M->getFunction("__cupbop_column_meta_table")) return;
@@ -1207,7 +1240,9 @@ struct AsmLowering {
       if (pred || s.ops.size() != 2) fail("unsupported predicated or malformed TCGEN allocation");
       Value *count = val(s.ops[1], S.I32);
       auto *cols = dyn_cast<ConstantInt>(count);
-      if (column) {
+      // Single-CTA hardware allocation/free exist independently of the tile
+      // adapter. The 512-column software arithmetic uses the returned logical base.
+      if (columnEngine) {
         if (schedule() != 2) fail("column TMEM allocations require direct CTA dispatch");
         if (cols && (cols->getLimitedValue() < 32 || cols->getLimitedValue() > 512 ||
                      !cols->getValue().isPowerOf2())) fail("expected 32 to 512 power-of-two TMEM columns");
