@@ -93,6 +93,7 @@ bool bar_inline_on();
 std::string cupbop_kernel_lookup_name(const std::string &name);
 void replace_wmma_intrinsics(llvm::Module *M);
 void replace_nvvm_wmma_intrinsics(llvm::Module *M);
+void expand_hopper_fp64_mma(llvm::Module *M);
 void replace_nvvm_mma_intrinsics(llvm::Module *M);
 // virt sub-pass form (S = 2, 16 lanes): one mma.sync call as replaceMmaStaged stages it. The glue symbols take the
 // slots (a, b, c, d): <sw>_sw_glue16 is the software glue (every form), <tcu>_glue16 the NT=16 TCU glue (f16/bf16 only,

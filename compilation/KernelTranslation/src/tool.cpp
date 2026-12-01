@@ -5272,6 +5272,54 @@ static void fuse_mma_sync_groups(llvm::Module *M) {
 // shuffles, _tcu = Vortex TCU, no suffix = dispatch). CUPBOP_MMA_LOWERING=auto|sw|tcu picks the suffix
 // (tensor_pick_symbol). Anything else is reported and aborts the translation.
 // =============================================================================
+// PTX's wide FP64 fragments are two consecutive eight-row blocks, repeated for
+// each group of four K columns. Expand before warp virtualization so the regular
+// 32-lane and staged subwarp paths both see the existing m8n8k4 collective.
+void expand_hopper_fp64_mma(Module *M) {
+  LLVMContext &ctx = M->getContext();
+  Type *f64 = Type::getDoubleTy(ctx);
+  StructType *pair = StructType::get(ctx, {f64, f64});
+  StructType *quad = StructType::get(ctx, {f64, f64, f64, f64});
+  FunctionType *atomType = FunctionType::get(pair, {f64, f64, f64, f64}, false);
+  for (unsigned k : {4u, 8u, 16u}) {
+    std::string name = "llvm.nvvm.mma.m16n8k" + std::to_string(k) + ".row.col.f64";
+    Function *wide = M->getFunction(name);
+    if (!wide || wide->use_empty()) continue;
+    unsigned groups = k / 4;
+    SmallVector<Type *, 16> argTypes(3 * groups + 4, f64);
+    if (wide->getFunctionType() != FunctionType::get(quad, argTypes, false))
+      report_fatal_error("incompatible wide FP64 MMA fragment signature: " + Twine(name));
+    FunctionCallee atom = M->getOrInsertFunction("llvm.nvvm.mma.m8n8k4.row.col.f64", atomType);
+    SmallVector<CallInst *, 16> calls;
+    for (User *user : wide->users()) {
+      auto *call = dyn_cast<CallInst>(user);
+      if (!call || call->getCalledFunction() != wide)
+        report_fatal_error("indirect wide FP64 MMA use: " + Twine(name));
+      calls.push_back(call);
+    }
+    for (CallInst *call : calls) {
+      IRBuilder<> b(call);
+      Value *result = UndefValue::get(quad);
+      for (unsigned half = 0; half < 2; ++half) {
+        Value *c0 = call->getArgOperand(3 * groups + 2 * half);
+        Value *c1 = call->getArgOperand(3 * groups + 2 * half + 1);
+        for (unsigned group = 0; group < groups; ++group) {
+          Value *a = call->getArgOperand(2 * group + half);
+          Value *bcol = call->getArgOperand(2 * groups + group);
+          CallInst *op = b.CreateCall(atom, {a, bcol, c0, c1}, "dmma.f64");
+          tensor_set_convergent(op);
+          c0 = b.CreateExtractValue(op, 0);
+          c1 = b.CreateExtractValue(op, 1);
+        }
+        result = b.CreateInsertValue(result, c0, 2 * half);
+        result = b.CreateInsertValue(result, c1, 2 * half + 1);
+      }
+      call->replaceAllUsesWith(result);
+      call->eraseFromParent();
+    }
+  }
+}
+
 void replace_nvvm_mma_intrinsics(llvm::Module *M) {
   fuse_mma_sync_groups(M); // CUPBOP_MMA_FUSE (default 0: no change)
   LLVMContext &Ctx = M->getContext();

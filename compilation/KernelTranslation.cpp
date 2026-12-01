@@ -260,6 +260,8 @@ int main(int argc, char **argv) {
   // (smem_reserve.cpp; nothing runs when the switch is off)
   analyze_smem_reserve(program);
 
+  expand_hopper_fp64_mma(program);
+
   DBG_LOG("init_block\n");
   init_block(program, fout);
   dumpFile(program, "0_after_init_block.ll");
