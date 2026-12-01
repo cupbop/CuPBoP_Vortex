@@ -10,7 +10,9 @@ set(CMAKE_VERBOSE_MAKEFILE ON)
 set(LIB_NAME ThreadPool)
 
 set(CMAKE_CXX_STANDARD 14)
-set(CMAKE_BUILD_TYPE Debug)
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Debug)
+endif()
 include_directories(./include)
 include_directories("${CUPBOP_CUDA_INCLUDE}")
 

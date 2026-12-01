@@ -13,7 +13,6 @@ set(LIB_NAME spmd2mpmd)
 set(CMAKE_CXX_STANDARD 17)
 #set(LLVM_ENABLE_ASSERTIONS ON)
 #set(LLVM_ENABLE_DUMP ON)
-set(CMAKE_BUILD_TYPE Debug)
 include_directories(./include)
 
 file(GLOB proj_HEADERS "include/*.h")
