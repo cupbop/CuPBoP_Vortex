@@ -1346,7 +1346,10 @@ static uint32_t cupbop_static_lmem_bytes(const std::string &func_stripped) {
 // CUPBOP_SMEM_SHRINK (translator, smem_reserve.cpp): the CTA bytes a kernel can touch per block shape, from
 // kernel_lmem_hi.log ("<kernel> <X> <Y> <Z> <bytes>"; no file = no entry). Launch: the smallest entry covering blockDim,
 // at most the usual size. CUPBOP_SMEM_SHRINK_RT=0 at run time ignores the file.
-static uint32_t cupbop_lmem_touched(const std::string &func_stripped, uint32_t usual, const dim3 &b) {
+static uint32_t cupbop_lmem_touched(const std::string &func_stripped, uint32_t statics, uint32_t dynamic, const dim3 &b) {
+  // The high-water table proves bounds on declared static objects only. Lifted
+  // CUDA entries can address the dynamic suffix through the same byte array.
+  if (dynamic) return statics + dynamic;
   struct E { uint32_t x, y, z, bytes; };
   static std::map<std::string, std::vector<E>> table;
   static uint64_t seen = 0;
@@ -1360,8 +1363,8 @@ static uint32_t cupbop_lmem_touched(const std::string &func_stripped, uint32_t u
     }
   }
   auto it = table.find(func_stripped);
-  if (it == table.end()) return usual;
-  uint32_t best = usual;
+  if (it == table.end()) return statics;
+  uint32_t best = statics;
   for (const E &e : it->second)
     if (b.x <= e.x && b.y <= e.y && b.z <= e.z && e.bytes < best) best = e.bytes;
   return best;
@@ -2838,8 +2841,8 @@ static cudaError_t cupbop_launch_kernel(const char *func, dim3 gridDim, dim3 blo
       block[0] = blockDim.x; block[1] = blockDim.y; block[2] = blockDim.z;
       ndim = 3;
       const uint32_t static_bytes = cupbop_static_lmem_bytes(table_name);
-      if (cooperative && sharedMem > UINT32_MAX - static_bytes) return cudaErrorInvalidConfiguration;
-      lmem = cupbop_lmem_touched(table_name, static_bytes + (uint32_t)sharedMem, blockDim);
+      if (sharedMem > UINT32_MAX - static_bytes) return cudaErrorInvalidConfiguration;
+      lmem = cupbop_lmem_touched(table_name, static_bytes, (uint32_t)sharedMem, blockDim);
     } else if (schedule == 1) {
       // core mapping (virt): CTA == CUDA block, but only P physical warps
       // (CUPBOP_VIRT_WARPS, default = all block warps). The kernel loops over
@@ -2892,7 +2895,9 @@ static cudaError_t cupbop_launch_kernel(const char *func, dim3 gridDim, dim3 blo
       // Lane gating needs the full warps dispatched (the kernel entry retires lanes >= L).
       block[0] = (L == nt) ? (uint32_t)std::min<uint64_t>((uint64_t)P * nt, block_threads) : P * nt; block[1] = 1; block[2] = 1;
       ndim = 3;
-      lmem = cupbop_lmem_touched(table_name, cupbop_static_lmem_bytes(table_name) + (uint32_t)sharedMem, blockDim);
+      const uint32_t static_bytes = cupbop_static_lmem_bytes(table_name);
+      if (sharedMem > UINT32_MAX - static_bytes) return cudaErrorInvalidConfiguration;
+      lmem = cupbop_lmem_touched(table_name, static_bytes, (uint32_t)sharedMem, blockDim);
       DBG_PRINT("virt: block_warps=%u physical_warps=%u lanes=%u cta_threads=%u\n", block_warps, P, L, block[0]);
     } else {
       // flat schedule: one CUDA block per hardware thread; the device entry recovers
