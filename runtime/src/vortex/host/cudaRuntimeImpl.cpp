@@ -563,10 +563,10 @@ extern "C" int cuTensorMapEncodeTiled(void *tensorMap, int tensorDataType, uint3
   if (!globalAddress || ((uintptr_t)globalAddress & 15)) return bad("globalAddress must be 16-byte aligned");
   if (!globalDim || !boxDim || (tensorRank > 1 && !globalStrides)) return bad("NULL globalDim / globalStrides / boxDim");
   if (interleave != 0) return bad("interleave other than CU_TENSOR_MAP_INTERLEAVE_NONE is not supported");
-  if (swizzle != 0 && swizzle != CUPBOP_TMAP_SWIZZLE_128B)
-    return bad("supported tensor map swizzles are NONE and 128B");
-  if (swizzle && uint64_t(boxDim[0]) * elem_of[tensorDataType] != 128)
-    return bad("128B swizzle requires a 128-byte innermost box in CuPBoP");
+  if (swizzle < 0 || swizzle > CUPBOP_TMAP_SWIZZLE_128B)
+    return bad("expected NONE, 32B, 64B or 128B swizzle with 16-byte atoms");
+  if (swizzle && uint64_t(boxDim[0]) * elem_of[tensorDataType] != (16u << swizzle))
+    return bad("swizzle requires a full-width innermost box in CuPBoP");
   if (oobFill != 0 && oobFill != 1) return bad("unknown oobFill");
   cupbop_tmap r;
   memset(&r, 0, sizeof(r));

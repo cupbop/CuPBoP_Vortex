@@ -316,6 +316,7 @@ static __attribute__((noinline)) void cupbop_tma_box(void *smem, const void *des
   }
   const uint32_t e = t->elem;
   const bool row_major = t->layout == CUPBOP_DXA_LAYOUT_ROW_MAJOR;
+  const unsigned sector_mask = (1u << t->swizzle) - 1;
   char *s = (char *)smem;
   for (uint32_t j4 = 0; j4 < b[4]; ++j4)
     for (uint32_t j3 = 0; j3 < b[3]; ++j3)
@@ -332,8 +333,8 @@ static __attribute__((noinline)) void cupbop_tma_box(void *smem, const void *des
             if (rank > 3) row += (uint64_t)g3 * t->stride[2];
             if (rank > 4) row += (uint64_t)g4 * t->stride[3];
           }
-          // For a 128-byte row the absolute row address supplies the swizzle phase.
-          uintptr_t flip = t->swizzle ? (((uintptr_t)s >> 7) & 7u) << 4 : 0;
+          // CUDA tiled maps XOR the low sector bits with the absolute 128-byte line.
+          uintptr_t flip = (((uintptr_t)s >> 7) & sector_mask) << 4;
           const unsigned row_bytes = b[0] * e;
           if (row_major && !store && row_in && c0 >= 0 && uint64_t(c0) + b[0] <= dm[0] &&
               cupbop_copy_tma_sectors(uintptr_t(s), uintptr_t(row + uint64_t(c0) * e), row_bytes, flip, 0)) {

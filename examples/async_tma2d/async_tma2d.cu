@@ -3,7 +3,9 @@
 // tensor is W x H floats with H not a multiple of the box: the last tile reads out-of-bounds rows as zeros.
 #include <cuda.h>
 #include "../async_common.h"
+#ifndef BX
 #define BX 32
+#endif
 #define BY 32
 __device__ __forceinline__ void tma_load_2d(void *dst, const CUtensorMap *map, uint64_t *bar, int x, int y) {
   asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4}], [%2];"
@@ -49,7 +51,7 @@ __global__ void tma2d(const __grid_constant__ CUtensorMap tmap, float *__restric
     mbar_wait(&full[s], (k >> 1) & 1);
     for (int i = t; i < BX * BY; i += blockDim.x) {
       const unsigned row = smem_u32(tile[s] + (i / BX) * BX);
-      const unsigned flip = swizzle ? ((row >> 7) & 7u) << 2 : 0;
+      const unsigned flip = ((row >> 7) & ((1u << swizzle) - 1u)) << 2;
       acc += tile[s][i ^ flip];
     }
     __syncthreads();
@@ -71,6 +73,13 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[i], "-w")) W = atoi(argv[i + 1]);
     if (!strcmp(argv[i], "-s")) swizzle = atoi(argv[i + 1]);
   }
+  // -s 1 is the historical 128-byte example; explicit widths exercise narrower maps.
+  if (swizzle == 1) swizzle = 128;
+  CUtensorMapSwizzle mode = CU_TENSOR_MAP_SWIZZLE_NONE;
+  if (swizzle == 32) mode = CU_TENSOR_MAP_SWIZZLE_32B;
+  else if (swizzle == 64) mode = CU_TENSOR_MAP_SWIZZLE_64B;
+  else if (swizzle == 128) mode = CU_TENSOR_MAP_SWIZZLE_128B;
+  else if (swizzle) return 2;
   const int H = blocks * ntiles * BY - 5, threads = 128;
   printf("async_tma2d: blocks=%d ntiles=%d tensor %dx%d box %dx%d\n", blocks, ntiles, W, H, BX, BY);
   const size_t nin = (size_t)W * H, nout = (size_t)blocks * threads;
@@ -86,9 +95,9 @@ int main(int argc, char **argv) {
   cuuint32_t box[2] = {BX, BY}, estr[2] = {1, 1};
   ASYNC_CHECK(cuTensorMapEncodeTiled(&tmap, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 2, d_in, dims, strides, box, estr,
                                      CU_TENSOR_MAP_INTERLEAVE_NONE,
-                                     swizzle ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE,
+                                     mode,
                                      CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
-  tma2d<<<blocks, threads>>>(tmap, d_out, ntiles, swizzle);
+  tma2d<<<blocks, threads>>>(tmap, d_out, ntiles, (int)mode);
   ASYNC_CHECK(cudaDeviceSynchronize());
   ASYNC_CHECK(cudaMemcpy(h_out, d_out, nout * 4, cudaMemcpyDeviceToHost));
   int errors = 0;
