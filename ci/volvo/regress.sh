@@ -3,6 +3,7 @@ set -eo pipefail
 v=$1 suite=$2
 variant=base
 [[ $suite == hopper ]] && variant=wgmma
+[[ $suite == column ]] && variant=column
 [[ $suite == hopper-high || $suite == sm90 ]] && variant=h100
 source "$(dirname "$(realpath "$0")")/setup_env.sh" "$v" "$variant"
 set -u
@@ -10,6 +11,9 @@ export TMPDIR="$ARTIFACT_ROOT/results/$v/regression"
 mkdir -p "$TMPDIR"
 cd "$CuPBoP_PATH"
 case $suite in
+column)
+  cd "$CULIFTER_HOME"
+  CULIFTER_TEST_SIMX=1 python -m pytest -v -ra test/test_blackwell_cluster_recovery.py;;
 sm90)
   dst=$(mktemp -d "$TMPDIR/sm90.XXXXXXXX")
   echo "$dst"

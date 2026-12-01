@@ -1,4 +1,4 @@
-# Source in bash: source /path/to/artifact/setup_env.sh [12.9|13.2] [base|wgmma|h100]
+# Source in bash: source /path/to/artifact/setup_env.sh [12.9|13.2] [base|wgmma|column|h100]
 export ARTIFACT_ROOT="$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../../.." && pwd -P)"
 export CuPBoP_PATH="$ARTIFACT_ROOT/CuPBoP_Vortex"
 export VORTEX_HOME="$ARTIFACT_ROOT/vortex-RT-knobs"
@@ -24,6 +24,10 @@ export VORTEX_PATH="$ARTIFACT_ROOT/build/vortex64"
 case ${2:-base} in
   base) ;;
   wgmma) VORTEX_PATH+="-wgmma"; VORTEX_CONFIGS+=" -DVX_CFG_TCU_WGMMA_ENABLE -DVX_CFG_TCU_SPARSE_ENABLE";;
+  column)
+    VORTEX_PATH+="-column"
+    VORTEX_CONFIGS+=" -DVX_CFG_ISSUE_WIDTH=4 -DVX_CFG_NUM_TCU_BLOCKS=4 -DVX_CFG_TCU_WGMMA_ENABLE -DVX_CFG_TCU_TMEM_ENABLE -DVX_CFG_TCU_TMEM_COLUMN_ENABLE"
+    ;;
   h100)
     VORTEX_PATH="$ARTIFACT_ROOT/build/profiles/h100"
     if [[ ! -s $VORTEX_PATH/profile.json ]]; then
@@ -42,7 +46,7 @@ print(*(re.search(r"^#define VX_CFG_NUM_" + key + r" (\d+)$", header, re.M)[1]
 PYCFG
     )
     ;;
-  *) echo "Expected base, wgmma or h100" >&2; return 2;;
+  *) echo "Expected base, wgmma, column or h100" >&2; return 2;;
 esac
 export VORTEX_PATH_TCU="$VORTEX_PATH" VORTEX_CONFIGS_TCU="$VORTEX_CONFIGS"
 export CUPBOP_BUILD_DIR="$ARTIFACT_ROOT/build/cupbop-$volvo_sdk-${2:-base}"
