@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 tf32_test=$(realpath "$(dirname "$0")/tf32_target_test.py")
+scratch_test=$(realpath "$(dirname "$0")/column_scratch_test.py")
 translator=$(realpath "$1")
 llvm_bin=$(realpath "$2")
 export LD_LIBRARY_PATH="$llvm_bin/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -176,5 +177,6 @@ if VORTEX_CONFIGS="$VORTEX_CONFIGS -DVX_CFG_ISSUE_WIDTH=8" "$translator" copies.
   exit 1
 fi
 grep -Eq 'CTA-pair column TMEM requires|unsupported TCGEN form:' geometry-pair.log
+python3 "$scratch_test" "$translator" "$llvm_bin"
 python3 "$tf32_test" "$translator" "$llvm_bin"
 echo 'Named TCGEN05 MMA shared, sparse tensor, block-scale, collectors, ashift and diagnostics passed'

@@ -6,6 +6,7 @@
 #include "async_copy.h"
 #include "tool.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -2872,6 +2873,120 @@ void foldIntegers(Function &F) {
   }
 }
 
+// The dense column helper rejects nonzero lanes and CTA warp ranks >= 4 before
+// accessing its 12 KiB slab. For 1-D CTAs these four issuers have tid.x
+// 0, 32, 64 and 96. Only remove trailing slabs whose issuer cannot reach
+// any use; the runtime's original addresses and synchronization stay intact.
+bool oneDimensionalKernel(Function &F) {
+  bool y = false, z = false;
+  auto *annotations = F.getParent()->getNamedMetadata("nvvm.annotations");
+  if (!annotations || !isKernelFunction(F.getParent(), &F)) return false;
+  for (auto *node : annotations->operands()) {
+    if (!node->getNumOperands()) continue;
+    auto *owner = dyn_cast_or_null<ValueAsMetadata>(node->getOperand(0));
+    if (!owner || owner->getValue() != &F) continue;
+    for (unsigned i = 1; i + 1 < node->getNumOperands(); i += 2) {
+      auto *key = dyn_cast_or_null<MDString>(node->getOperand(i));
+      if (!key) continue;
+      auto name = key->getString();
+      if (name != "maxntidy" && name != "reqntidy" && name != "maxntidz" && name != "reqntidz") continue;
+      auto *n = mdconst::dyn_extract_or_null<ConstantInt>(node->getOperand(i + 1));
+      if (!n || !n->isOne()) return false;
+      (name.back() == 'y' ? y : z) = true;
+    }
+  }
+  return y && z;
+}
+
+// Evaluate only deterministic integer expressions of this CUDA thread ID.
+// Loads, kernel arguments, PHIs, elections and side effects are unknown.
+ConstantInt *integerAtThread(Value *v, unsigned tid, DenseMap<Value *, ConstantInt *> &cache) {
+  if (auto *c = dyn_cast<ConstantInt>(v)) return c;
+  if (auto hit = cache.find(v); hit != cache.end()) return hit->second;
+  auto *i = dyn_cast<Instruction>(v);
+  if (!i || !i->getType()->isIntegerTy() || cache.size() >= 2048) return nullptr;
+  cache[v] = nullptr;
+  if (auto *call = dyn_cast<CallInst>(i)) {
+    auto *fn = call->getCalledFunction();
+    if (fn && fn->getIntrinsicID() == Intrinsic::nvvm_read_ptx_sreg_tid_x)
+      cache[v] = cast<ConstantInt>(ConstantInt::get(i->getType(), tid));
+  } else if (isa<BinaryOperator, CastInst, ICmpInst>(i)) {
+    SmallVector<Constant *, 2> args;
+    for (auto &operand : i->operands()) {
+      auto *c = integerAtThread(operand, tid, cache);
+      if (!c) return nullptr;
+      args.push_back(c);
+    }
+    cache[v] = dyn_cast_or_null<ConstantInt>(ConstantFoldInstOperands(
+        i, args, i->getModule()->getDataLayout(), nullptr, false));
+  }
+  return cache.lookup(v);
+}
+
+unsigned columnSlabsFor(CallInst &call, DominatorTree &dt) {
+  auto *site = call.getParent();
+  if (!dt.isReachableFromEntry(site)) return 4;
+  for (int warp = 3; warp > 0; --warp) {
+    bool reachable = true;
+    DenseMap<Value *, ConstantInt *> cache;
+    for (auto *node = dt.getNode(site)->getIDom(); node; node = node->getIDom()) {
+      auto *br = dyn_cast<BranchInst>(node->getBlock()->getTerminator());
+      if (!br || !br->isConditional() || br->getSuccessor(0) == br->getSuccessor(1)) continue;
+      auto *v = integerAtThread(br->getCondition(), 32 * warp, cache);
+      if (!v) continue;
+      // LLVM edge 0 is taken when the condition is true.
+      auto *excluded = br->getSuccessor(v->isZero() ? 0 : 1);
+      if (dt.dominates(BasicBlockEdge(br->getParent(), excluded), site)) {
+        reachable = false;
+        break;
+      }
+    }
+    if (reachable) return warp + 1;
+  }
+  return 1;
+}
+
+void sizeDenseColumnScratch(Module &m) {
+  auto *scratch = m.getGlobalVariable("__cupbop_column_scratch", true);
+  constexpr unsigned slab = (128 + 256) * 32;
+  if (!scratch || !scratch->hasLocalLinkage() || scratch->getAddressSpace() != 3 ||
+      scratch->getValueType() != ArrayType::get(Type::getInt8Ty(m.getContext()), 4 * slab)) return;
+  SmallVector<Value *, 4> todo{scratch};
+  std::map<Function *, std::vector<CallInst *>> calls;
+  while (!todo.empty()) {
+    auto *v = todo.pop_back_val();
+    for (auto &use : v->uses()) {
+      auto *user = use.getUser();
+      if (auto *op = dyn_cast<Operator>(user))
+        if (op->getOpcode() == Instruction::AddrSpaceCast || op->getOpcode() == Instruction::BitCast) {
+          todo.push_back(user);
+          continue;
+        }
+      auto *call = dyn_cast<CallInst>(user);
+      if (!call || !call->getCalledFunction() || call->getCalledFunction()->getName() != "__cupbop_column_mma" ||
+          call->arg_size() != 7 || &call->getArgOperandUse(4) != &use) return;
+      calls[call->getFunction()].push_back(call);
+    }
+  }
+  if (calls.empty()) return;
+  unsigned slabs = 1;
+  for (auto &[f, users] : calls) {
+    if (!oneDimensionalKernel(*f)) return;
+    DominatorTree dt(*f);
+    for (auto *call : users) {
+      slabs = std::max(slabs, columnSlabsFor(*call, dt));
+      if (slabs == 4) return;
+    }
+  }
+  auto *type = ArrayType::get(Type::getInt8Ty(m.getContext()), slabs * slab);
+  auto *replacement = new GlobalVariable(m, type, false, scratch->getLinkage(), UndefValue::get(type),
+                                         "", scratch, GlobalVariable::NotThreadLocal, 3);
+  replacement->takeName(scratch);
+  replacement->setAlignment(scratch->getAlign());
+  scratch->replaceAllUsesWith(replacement);
+  scratch->eraseFromParent();
+}
+
 // A CUtensorMap kernel parameter (CuLifter: [2 x <8 x i64>], whose address the lifted code takes with
 // cvta.param) becomes an i64: the CUDA host passes it in one 8-byte launch slot (cudaLaunchKernel_vortex), which
 // holds the device address of its record (cuTensorMapEncodeTiled shim). The body sees the old value rebuilt from
@@ -3476,6 +3591,7 @@ void lower_async_ptx(Module *M) {
 
   // 3. constant mbarrier addresses (CuLifter), then the §5.3 move
   for (auto *F : touched) foldIntegers(*F);
+  if (sched == 2) sizeDenseColumnScratch(*M);
   for (auto &F : *M)
     if (!F.isDeclaration()) moveArrives(S, &F);
   // A copy completing on an mbarrier that no arrive of its own thread follows (before a wait) relies on the
