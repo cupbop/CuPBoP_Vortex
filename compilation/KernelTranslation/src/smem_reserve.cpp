@@ -51,6 +51,9 @@
 // list (kShapes; the limits reach the canonicalization as !range too), and kernel_lmem_hi.log gets
 // "<kernel> <X> <Y> <Z> <bytes>": sound for every launch with blockDim.x <= X, .y <= Y, .z <= Z. The host takes the
 // smallest entry covering the launch, at most the usual static + dynamic size; no covering entry = the usual size.
+// Once either proof budget is exhausted for a kernel, further optional shapes for that kernel are
+// skipped. Other kernels keep their own budgets. CUPBOP_SMEM_PROOF_STEPS can lower the default for
+// constrained builds. Skipped shapes use the recorded static allocation.
 // An access whose extent is not known (TMA / bulk copy helpers) or any failure of the proof leaves no entry.
 #include "smem_reserve.h"
 #include "tool.h"
@@ -135,7 +138,16 @@ std::map<std::pair<std::string, std::string>, std::string> g_why;
 
 const size_t kMaxTuples = 32;      // header-phi tuples per loop and outer binding
 const size_t kMaxDistinct = 4;     // a phi with more distinct ranges among the tuples is widened to "any value"
-const uint64_t kMaxSteps = 4000000; // transfer-function evaluations per function
+uint64_t proofSteps() {
+  static const uint64_t limit = []() -> uint64_t {
+    constexpr uint64_t defaultLimit = 4000000;
+    const char *text = std::getenv("CUPBOP_SMEM_PROOF_STEPS");
+    uint64_t value;
+    return text && !StringRef(text).getAsInteger(10, value) && value > 0 && value < defaultLimit
+               ? value : defaultLimit;
+  }();
+  return limit;
+}
 
 struct Tuple {
   int id;
@@ -252,7 +264,7 @@ ConstantRange RangeEval::eval(Value *V, const Ctx &ctx) {
   auto key = std::make_pair((const Value *)I, ids(r));
   auto it = memo.find(key);
   if (it != memo.end()) return it->second;
-  if (++steps > kMaxSteps) {
+  if (++steps > proofSteps()) {
     aborted = true;
     why = "evaluation budget";
     return full(W);
@@ -523,7 +535,7 @@ std::optional<ConstantRange> RangeEval::enumerate(Instruction *Root, const Ctx &
       if (++digit[a] < size[a]) break;
       digit[a] = 0;
     }
-    if ((steps += order.size() / 64 + 1) > kMaxSteps * 4) {
+    if ((steps += order.size() / 64 + 1) > proofSteps() * 4) {
       aborted = true;
       why = "enumeration budget";
       return std::nullopt;
@@ -1016,7 +1028,7 @@ std::unique_ptr<Module> canonical_clone(Module *M) {
 }
 
 // CUPBOP_SMEM_SHRINK: one run per block shape; g_ends gets the ends of the globals proven for that shape
-void analyze_shape(Module *Orig, const Shape &sh) {
+void analyze_shape(Module *Orig, const Shape &sh, std::set<std::string> &remaining) {
   g_shape = sh;
   g_hull = true;
   std::unique_ptr<Module> Clone = canonical_clone(Orig);
@@ -1041,6 +1053,7 @@ void analyze_shape(Module *Orig, const Shape &sh) {
     for (Function *F : fs) kernels_only &= isKernelFunction(M, F);
     if (!kernels_only) continue;
     for (Function *F : fs) {
+      if (!remaining.count(F->getName().str())) continue;
       auto &E = evals[F];
       if (!E) E = std::make_unique<RangeEval>(*F);
       if (E->aborted) continue;
@@ -1051,11 +1064,18 @@ void analyze_shape(Module *Orig, const Shape &sh) {
         g_ends[{F->getName().str(), G->getName().str()}].push_back({sh, GU.end()});
     }
   }
+  for (const auto &[F, E] : evals) {
+    if (E->aborted) {
+      remaining.erase(F->getName().str());
+      fprintf(stderr, "[CuPBoP] smem shrink: %s: %s exhausted at %ux%ux%u; skipping remaining shapes\n",
+              shortName(F->getName().str()).c_str(), E->why.c_str(), sh.x, sh.y, sh.z);
+    }
+  }
   g_shape = Shape{1024, 1024, 64};
   g_hull = false;
 }
 
-void analyze_impl(Module *Orig) {
+void analyze_impl(Module *Orig, std::set<std::string> &remaining) {
   std::unique_ptr<Module> Clone = canonical_clone(Orig);
   if (!Clone) {
     fprintf(stderr, "[CuPBoP] smem reserve analysis: canonicalization pipeline unavailable; nothing proven\n");
@@ -1103,15 +1123,20 @@ void analyze_impl(Module *Orig) {
       uint64_t low = kNone;
       std::string why;
       if (GU.run(&low, why)) g_lowest[key] = low;
-      else g_why[key] = why;
+      else g_why[key] = E->aborted ? E->why : why;
     }
   }
-  for (auto &[F, E] : evals)
+  for (auto &[F, E] : evals) {
+    if (!E->aborted) remaining.insert(F->getName().str());
+    else if (smem_shrink_enabled())
+      fprintf(stderr, "[CuPBoP] smem shrink: %s: %s exhausted for unrestricted block; skipping optional shapes\n",
+              shortName(F->getName().str()).c_str(), E->why.c_str());
     fprintf(stderr, "[CuPBoP] smem reserve analysis: %s: %llu evaluations, %llu loop fixpoints, %llu widened phis, "
                     "%llu/%llu slices enumerated%s\n",
             shortName(F->getName().str()).c_str(), (unsigned long long)E->steps, (unsigned long long)E->loops,
             (unsigned long long)E->widened, (unsigned long long)E->enumOk, (unsigned long long)E->enums,
             E->aborted ? " (aborted)" : "");
+  }
   for (auto &[k, v] : g_lowest)
     fprintf(stderr, "[CuPBoP] smem reserve analysis: %s: @%s lowest touched byte %s\n", shortName(k.first).c_str(),
             k.second.c_str(), v == kNone ? "none" : std::to_string(v).c_str());
@@ -1121,9 +1146,14 @@ void analyze_impl(Module *Orig) {
 }
 
 void *analyze_thread(void *p) {
-  analyze_impl(static_cast<Module *>(p));
-  if (smem_shrink_enabled())
-    for (const Shape &sh : kShapes) analyze_shape(static_cast<Module *>(p), sh);
+  std::set<std::string> remaining;
+  analyze_impl(static_cast<Module *>(p), remaining);
+  if (smem_shrink_enabled()) {
+    for (const Shape &sh : kShapes) {
+      if (remaining.empty()) break;
+      analyze_shape(static_cast<Module *>(p), sh, remaining);
+    }
+  }
   return nullptr;
 }
 
