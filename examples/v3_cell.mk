@@ -81,4 +81,9 @@ endif
 ifeq ($(CUPBOP_ASYNC_CHECKS),1)
 VX_CFLAGS += -DCUPBOP_ASYNC_CHECKS
 endif
+# lo-dot (src/lift_opt/lodot.cpp) regrouped an FMA-lowered tl.dot of this kernel: bottom-up pre-RA scheduling keeps the groups
+# (the default bidirectional scheduler interleaves them again and the accumulators spill). Only kernels with the mark.
+ifneq ($(wildcard $(CUPBOP_WORK)/.cupbop-lo-dot),)
+VX_CFLAGS += -mllvm -misched-prera-direction=bottomup
+endif
 VX_CFLAGS += $(CUPBOP_VX_EXTRA_CFLAGS)

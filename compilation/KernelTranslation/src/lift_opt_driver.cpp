@@ -319,6 +319,7 @@ bool loTritonHasDot(Module &M);
 Module *run_triton_lo_mma(Module *M) {
   const char *e = std::getenv("CUPBOP_TRITON_LOMMA"), *s = std::getenv("VORTEX_SCHEDULE_FLAG"), *simt = std::getenv("CUPBOP_TRITON_SIMT");
   const bool off = e && std::atoi(e) == 0, simt_on = !simt || std::atoi(simt) != 0;
+  std::remove(".cupbop-lo-dot");   // lo-dot's mark for the kernel cell (examples/v3_cell.mk): only a run of lo-dot that rewrote a dot leaves it
   const int sched = s ? std::atoi(s) : -1;
   const bool mma = sched == 2 && !narrow_warp() && tcu_lowering();
   // the SIMT passes (src/lift_opt/lotriton.cpp) skip a module with tl.dot. They do not need the tensor unit, and neither do lo-sched and lo-f16
@@ -335,7 +336,8 @@ Module *run_triton_lo_mma(Module *M) {
   std::string pipe;
   if (simt_here) pipe += "lo-gep,lo-tmask,lo-fdiv,lo-ex2,lo-fpext,lo-fma,";
   if (mma) pipe += triton_has_dot() ? "lo-mma<no-hoist;no-sched;no-f16;no-fp;lane-eval>,lo-saddr," : "lo-mma<no-hoist;no-sched;no-f16;no-fp>,";
-  pipe += sched == 2 ? "lo-sched,lo-f16" : "verify";   // schedule 1 keeps what lo-mma's measurements found there
+  // lo-dot (src/lift_opt/lodot.cpp): a tl.dot on the FMA path in register-sized groups, ahead of lo-sched as its measurements had it
+  pipe += sched == 2 ? "lo-dot,lo-sched,lo-f16" : "verify";   // schedule 1 keeps what lo-mma's measurements found there
   // Measurement only (experiments/ablation): CUPBOP_TRITON_SKIP=<pass,...> drops those passes (by name, before any <...>) from the pipeline above.
   if (const char *k = std::getenv("CUPBOP_TRITON_SKIP"); k && *k) {
     const std::string skip = std::string(",") + k + ",";

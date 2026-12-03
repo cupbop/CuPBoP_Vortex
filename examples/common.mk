@@ -203,7 +203,7 @@ rebuild-ir:
 
 clean:
 	rm -f *.out *.o *.dump *.log *.ll *.bc *.elf *.vxbin *.bin
-	rm -f .cupbop-live-cta-barrier
+	rm -f .cupbop-live-cta-barrier .cupbop-lo-dot
 	rm -rf .cupbop-cuda-headers
 	rm -f *.cui *.cubin *.fatbin *.s
 	rm -f lookup.txt lookup_global_symbols.txt
