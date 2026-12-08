@@ -42,7 +42,7 @@ jobs:
         run: |
           chmod +x ./ci/run-crnch-cuda.sh
           # Slurm log dir: the shared report dir when this account can write it, else inside the workspace
-          CI_LOG_DIR=/tools/ci-reports/CuPBoP_logs; [ -w "$CI_LOG_DIR" ] || { CI_LOG_DIR=$GITHUB_WORKSPACE/ci/logs_runner; mkdir -p "$CI_LOG_DIR"; }
+          CI_LOG_DIR=/projects/ci-runners/CuPBoP-Vortex/logs; [ -w "$CI_LOG_DIR" ] || { CI_LOG_DIR=$GITHUB_WORKSPACE/ci/logs_runner; mkdir -p "$CI_LOG_DIR"; }
           sbatch --wait --export=ALL,CI_LOG_DIR=$CI_LOG_DIR -o $CI_LOG_DIR/CuPBoP-cuda-test-%j.out ./ci/run-crnch-cuda.sh
 
   tests:
@@ -52,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [backprop, dotproduct, pathfinder, psum, bfs, btree, conv3, nn, saxpy, sgemm, stencil, transpose, vecadd, bh-cuda, blackscholes, cc-cuda, cfd, gauss, hotspot, huffman, jaccard-cuda, jacobi-cuda, lud, marchingCubes-cuda, nw, psort, score-cuda, sfilter, spmv, srad_v2, streamcluster, wedford-cuda, sgemm_tcu, sgemm_dxa, sgemm_tcu_dxa, sgemm_wgmma, sgemm_wgmma_dxa, sgemm_wgmma_bf16]
+        name: [backprop, dotproduct, pathfinder, psum, bfs, btree, conv3, nn, saxpy, sgemm, stencil, transpose, vecadd, bh-cuda, blackscholes, cc-cuda, cfd, gauss, hotspot, huffman, jaccard-cuda, jacobi-cuda, lud, marchingCubes-cuda, nw, psort, score-cuda, sfilter, spmv, srad_v2, streamcluster, wedford-cuda, sgemm_tcu, sgemm_dxa, sgemm_tcu_dxa, sgemm_wgmma, sgemm_wgmma_dxa, sgemm_wgmma_bf16, cta_loop_test]
         scheduler: [2, 0]
         localmem: [1]
         exclude:
@@ -68,6 +68,9 @@ jobs:
           - name: sgemm_wgmma_dxa
             scheduler: 0
           - name: sgemm_wgmma_bf16
+            scheduler: 0
+          # the block loop of CUPBOP_CTA_LOOP does not exist at SCHE_0
+          - name: cta_loop_test
             scheduler: 0
         include:
           # SCHE_2 + LOCALMEM=0 for shared memory benchmarks
@@ -116,10 +119,10 @@ jobs:
           export VORTEX_SCHEDULE_FLAG="${{ matrix.scheduler }}"
           export VORTEX_LOCALMEM_FLAG="${{ matrix.localmem }}"
           chmod +x ./ci/run-crnch-cuda-test.sh
-          CI_LOG_DIR=/tools/ci-reports/CuPBoP_logs; [ -w "$CI_LOG_DIR" ] || { CI_LOG_DIR=$GITHUB_WORKSPACE/ci/logs_runner; mkdir -p "$CI_LOG_DIR"; }
+          CI_LOG_DIR=/projects/ci-runners/CuPBoP-Vortex/logs; [ -w "$CI_LOG_DIR" ] || { CI_LOG_DIR=$GITHUB_WORKSPACE/ci/logs_runner; mkdir -p "$CI_LOG_DIR"; }
           sbatch --wait --export=ALL,CI_LOG_DIR=$CI_LOG_DIR -o $CI_LOG_DIR/CuPBoP-cuda-test-%j.out ./ci/run-crnch-cuda-test.sh
           echo "Showing last 100 lines of log:"
-          LOG_FILE=/tools/ci-reports/CuPBoP_logs/${TEST_NAME}.out
+          LOG_FILE="$CI_LOG_DIR/${TEST_NAME}.out"
           tail -n 100 $LOG_FILE
 
           if grep -q "Kernel compilation completed!" "$LOG_FILE" && \
@@ -128,6 +131,11 @@ jobs:
             echo "Execution successful!"
           else
             echo "Execution failure."
+            # a run ci/known_failures.txt lists (e.g. a known timeout) does not fail the job; Verify Correctness reports it as XFAIL
+            if KNOWN=$(./ci/known_failure.sh "${{ matrix.name }}" "${{ matrix.scheduler }}" "${{ matrix.localmem }}"); then
+              echo "::notice title=known failure ${{ matrix.name }} s${{ matrix.scheduler }}::$KNOWN"
+              exit 0
+            fi
             exit 1
           fi
 

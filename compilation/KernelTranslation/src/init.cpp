@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iostream>
 
+#include "llvm/ADT/SetVector.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
@@ -44,7 +45,7 @@ using namespace llvm;
 
 bool inline_warp_level_func(llvm::Module *M) {
   bool changed = false;
-  std::set<llvm::Function *> need_remove;
+  llvm::SetVector<llvm::Function *> need_remove;
 
   // For SCHE_0 (FLAT), skip inlining shfl wrappers — they will be
   // replaced by ReplaceWarpLevelPrimitive with warp_shfl emulation.
@@ -124,7 +125,7 @@ bool inline_shfl_helpers(llvm::Module *M) {
   bool changed = false;
   // Collect inline targets first (avoid iterator invalidation)
   SmallVector<CallInst *, 16> to_inline;
-  std::set<llvm::Function *> need_remove;
+  llvm::SetVector<llvm::Function *> need_remove;
   for (auto &F : *M) {
     if (!isKernelFunction(M, &F))
       continue;
@@ -192,8 +193,8 @@ bool find_sreg_inst(llvm::Function *F) {
 }
 bool inline_func_with_tid(llvm::Module *M) {
   bool changed = false;
-  std::set<llvm::Function *> need_remove;
-  std::set<CallInst *> need_inline;
+  llvm::SetVector<llvm::Function *> need_remove;
+  llvm::SetVector<CallInst *> need_inline;
   for (Module::iterator i = M->begin(), e = M->end(); i != e; ++i) {
     Function *F = &(*i);
     auto func_name = F->getName().str();
@@ -255,6 +256,13 @@ void create_global_variable(llvm::Module *M) {
   new llvm::GlobalVariable(*M, I32, false, llvm::GlobalValue::ExternalLinkage,
                            zero, "inter_warp_index", NULL,
                            llvm::GlobalValue::NotThreadLocal, 0, false);
+  // Core mapping (virt): number of the pass of the single warp loop this hardware
+  // thread is in (0, 1, ...). Context arrays are indexed by it, so the mapping
+  // needs no division and no warp-size constant (NT and the lane count L are
+  // runtime values). Localized per function like intra_warp_index.
+  new llvm::GlobalVariable(*M, I32, false, llvm::GlobalValue::ExternalLinkage,
+                           zero, "intra_warp_slot", NULL,
+                           llvm::GlobalValue::NotThreadLocal, 0, false);
 
   new llvm::GlobalVariable(*M, I32, false, llvm::GlobalValue::ExternalLinkage,
                            NULL, "__warps_per_group", NULL,
@@ -275,40 +283,22 @@ void create_global_variable(llvm::Module *M) {
     // dim3_t = union { struct {uint32_t x,y,z}; uint32_t m[3]; }
     auto Dim3Type = llvm::StructType::create(M->getContext(), {I32, I32, I32}, "dim3_t");
 
-    // Remove CUDA's dummy declarations (non-TLS, addrspace(1), { i8 } types)
-    // so we can create proper globals matching vx_spawn's definitions.
-    if (auto *existing = M->getGlobalVariable("blockIdx")) {
-      existing->eraseFromParent();
+    // Clang's dummy builtin objects can still have users (including the
+    // 'this' pointer of an inlined operator dim3). Retarget those users before
+    // erasing the old addrspace(1) global; debug records also track the cast.
+    for (StringRef name : {"blockIdx", "threadIdx", "blockDim", "gridDim"}) {
+      auto *old = M->getNamedGlobal(name);
+      const bool perThread = name == "blockIdx" || name == "threadIdx";
+      auto *gv = new GlobalVariable(*M, Dim3Type, false, GlobalValue::ExternalLinkage, nullptr,
+                                    old ? "" : name, nullptr, perThread ? GlobalValue::GeneralDynamicTLSModel
+                                                                        : GlobalValue::NotThreadLocal);
+      gv->setDSOLocal(perThread);
+      if (old) {
+        gv->takeName(old);
+        old->replaceAllUsesWith(ConstantExpr::getPointerCast(gv, old->getType()));
+        old->eraseFromParent();
+      }
     }
-    if (auto *existing = M->getGlobalVariable("threadIdx")) {
-      existing->eraseFromParent();
-    }
-    if (auto *existing = M->getGlobalVariable("blockDim")) {
-      existing->eraseFromParent();
-    }
-    if (auto *existing = M->getGlobalVariable("gridDim")) {
-      existing->eraseFromParent();
-    }
-
-    // TLS: blockIdx, threadIdx (set by vx_spawn's process_threads)
-    auto blockIdxGV = new llvm::GlobalVariable(*M, Dim3Type, false, llvm::GlobalValue::ExternalLinkage,
-                             NULL, "blockIdx", NULL,
-                             llvm::GlobalValue::GeneralDynamicTLSModel, 0, false);
-    blockIdxGV->setDSOLocal(true);
-
-    auto threadIdxGV = new llvm::GlobalVariable(*M, Dim3Type, false, llvm::GlobalValue::ExternalLinkage,
-                             NULL, "threadIdx", NULL,
-                             llvm::GlobalValue::GeneralDynamicTLSModel, 0, false);
-    threadIdxGV->setDSOLocal(true);
-
-    // Global structs: blockDim, gridDim (set by vx_spawn_threads before callback)
-    new llvm::GlobalVariable(*M, Dim3Type, false, llvm::GlobalValue::ExternalLinkage,
-                             NULL, "blockDim", NULL,
-                             llvm::GlobalValue::NotThreadLocal, 0, false);
-    new llvm::GlobalVariable(*M, Dim3Type, false, llvm::GlobalValue::ExternalLinkage,
-                             NULL, "gridDim", NULL,
-                             llvm::GlobalValue::NotThreadLocal, 0, false);
-
   } else {
     // Schedule 0/1: use CuPBoP's individual i32 globals (populated by cuda_*_wrapper)
     // TLS seed for divergence tracking — value is always 0 but LLVM treats
@@ -986,15 +976,19 @@ void init_block(llvm::Module *M, std::ofstream &fout) {
     local_mem_use = std::stoi(std::string(env));
   }
 
+  log_vx_local_mem_requests(M); // the window of __vx_local_mem_offset(size) (memory_hierarchy.cpp)
   if (schedule == 0)
   {
     mem_share2global(M);
   }
 
-  else if (schedule == 2)
+  else if (schedule == 2 || schedule == 1)
   {
+    // 1:1 and core mapping (virt): one CTA per CUDA block, __shared__ in the CTA's local memory
     if (local_mem_use == 1)
     {
+      prepare_wgmma_scratch(M);
+      prepare_mma_sp_scratch(M);
       mem_share2local(M);
     }
     else
@@ -1004,7 +998,7 @@ void init_block(llvm::Module *M, std::ofstream &fout) {
   }
     else 
     {
-    std::cerr << "Error: invalid VORTEX_SCHEDULE_FLAG (use 0 or 2)\n";
+    std::cerr << "Error: invalid VORTEX_SCHEDULE_FLAG (use 0, 1 or 2)\n";
     std::exit(1);
     }
   // replace constant memory (addrspace 4 → 0)

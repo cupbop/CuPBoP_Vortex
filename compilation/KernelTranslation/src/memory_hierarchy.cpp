@@ -1,6 +1,8 @@
 #include "memory_hierarchy.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -10,6 +12,7 @@
 #include "llvm/Transforms/Utils/ValueMapper.h"
 #include <assert.h>
 #include "tool.h"
+#include "smem_reserve.h"
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -27,7 +30,7 @@ void mem_share2global(llvm::Module *M) {
   llvm::Type *Int64T = Type::getInt64Ty(*C);
   llvm::Type *Int8T = Type::getInt8Ty(*C);
 
-  std::map<GlobalVariable *, GlobalVariable *> corresponding_global_memory;
+  llvm::MapVector<GlobalVariable *, GlobalVariable *> corresponding_global_memory;
   std::set<llvm::Instruction *> need_remove;
   std::set<GlobalVariable *> need_remove_share_memory;
 
@@ -279,7 +282,7 @@ void mem_share2global_sche_2(llvm::Module *M) {
     }
   }
 
-  DenseMap<GlobalVariable*, GlobalVariable*> MapToSlicedGlobal;
+  llvm::MapVector<GlobalVariable*, GlobalVariable*> MapToSlicedGlobal;
 
   // 2) Create per-CTA slice globals in AS=1
   auto createNoTLSGlobal = [&](Type *Ty, StringRef Name) -> GlobalVariable* {
@@ -333,6 +336,19 @@ void mem_share2global_sche_2(llvm::Module *M) {
 
   // (a) Load block index: individual TLS (SCHE_0) or blockIdx struct (SCHE_2)
   auto getTLSLoadI32 = [&](IRBuilder<> &B, const char *Name) -> Value* {
+    // 1:1 and core mapping: with sreg_from_csr the legacy TLS copies below are no longer made (kernel_main), so
+    // ask for the CUDA block index like the kernel does; replace_built_in_function lowers the sreg to the CTA's
+    // block-id CSR. (Not a csrr asm here: this runs before replace_asm_call, which drops asm it does not know.)
+    if (sreg_from_csr()) {
+      int sched = 0;
+      if (const char *e = std::getenv("VORTEX_SCHEDULE_FLAG")) sched = std::atoi(e);
+      if (sched == 1 || sched == 2) {
+        FunctionCallee sreg = M->getOrInsertFunction(
+            strcmp(Name, "block_index_x") == 0 ? "llvm.nvvm.read.ptx.sreg.ctaid.x" : "llvm.nvvm.read.ptx.sreg.ctaid.y",
+            FunctionType::get(I32, false));
+        return B.CreateCall(sreg, {}, Name);
+      }
+    }
     auto *GV = M->getGlobalVariable(Name, /*AllowInternal*/true);
     if (GV) {
       // SCHE_0: individual TLS global (block_index_x, block_index_y)
@@ -515,6 +531,50 @@ static void breakConstantExprUses(llvm::Value *V, llvm::Function *F) {
   }
 }
 
+// CUPBOP_SMEM_RESERVE_DROP: smem_reserve_drop_for over mem_share2local's static layout (Item = {GV, off})
+template <class Items>
+static uint32_t smem_reserve_drop_bytes(llvm::Function &F, const Items &layout,
+                                        const llvm::SmallVectorImpl<llvm::GlobalVariable *> &usedDynamic,
+                                        uint32_t staticAligned) {
+  if (!smem_reserve_drop_enabled()) return 0;
+  std::vector<std::pair<llvm::GlobalVariable *, uint32_t>> st;
+  for (auto &it : layout) st.push_back({it.GV, it.off});
+  std::vector<llvm::GlobalVariable *> dy(usedDynamic.begin(), usedDynamic.end());
+  const uint32_t drop = smem_reserve_drop_for(F, st, dy, staticAligned);
+  smem_shrink_log(F, st, dy, drop);   // CUPBOP_SMEM_SHRINK (no-op when off)
+  return drop;
+}
+
+// kernel_lmem.log: "<kernel> <bytes>" lines, the per-CTA local memory of each kernel. The host takes the largest entry
+// per kernel as the launch's lmem_size (cudaRuntimeImpl.cpp cupbop_static_lmem_bytes), which under the KMU launch is the
+// stride of the CTA windows (VX_CSR_CTA_LMEM_ADDR). One stream for every writer of a translator run, truncated on first
+// use: a second stream opened later in truncating mode dropped what the first had written.
+static std::ofstream &kernel_lmem_log() {
+  static std::ofstream f("kernel_lmem.log");
+  return f;
+}
+
+// Shared memory a kernel takes through the Vortex API __vx_local_mem_offset(size) instead of __shared__ variables (the
+// hand-written DXA example sgemm_dxa). The legacy launch carved base + group_id * size from that argument; under the KMU
+// launch the call returns the CTA's window (cudaKernelImpl.cpp), whose size the host reads from kernel_lmem.log, with
+// LOCALMEM 1 or 0 (the DXA writes local memory either way). Without an entry the window was 0 bytes and the CTAs that
+// share a core overwrote each other's tiles (sgemm_dxa 127/256 wrong since launch2 e360b89). Logs the largest constant
+// size per function; a size known only at run time cannot be logged and is reported. Called for every schedule (init.cpp).
+void log_vx_local_mem_requests(llvm::Module *M) {
+  using namespace llvm;
+  for (Function &F : *M) {
+    if (F.isDeclaration()) continue;
+    uint64_t want = 0;
+    for (Instruction &I : instructions(F))
+      if (auto *CI = dyn_cast<CallInst>(&I))
+        if (Function *G = CI->getCalledFunction(); G && G->getName() == "_Z21__vx_local_mem_offsetj" && CI->arg_size() == 1) {
+          if (auto *K = dyn_cast<ConstantInt>(CI->getArgOperand(0))) want = std::max<uint64_t>(want, K->getZExtValue());
+          else errs() << "log_vx_local_mem_requests: " << F.getName() << ": __vx_local_mem_offset with a run-time size, not in kernel_lmem.log\n";
+        }
+    if (want) { kernel_lmem_log() << F.getName().str() << " " << want << "\n"; kernel_lmem_log().flush(); }
+  }
+}
+
 void mem_share2local(llvm::Module *M) {
   using namespace llvm;
 
@@ -527,8 +587,16 @@ void mem_share2local(llvm::Module *M) {
   auto *I8Ptr = PointerType::get(I8, 0);
 
   // runtime hooks
+  // The CTA's shared-memory base. The device runtime's always_inline __cupbop_vx_local_alloc
+  // (cudaKernelImpl.cpp, a read of VX_CSR_CTA_LMEM_ADDR) is LTO-linked into the kernel, so the base
+  // becomes one csrr; plain "vx_local_alloc" resolves to an out-of-line copy in the separately
+  // compiled kernel_wrapper.cpp, i.e. a real call that makes every shared-memory kernel non-leaf
+  // (ra and callee-saved saves, a larger stack frame). The name must keep containing
+  // "vx_local_alloc" (insert_sync hoists the prologue by that name) and must not contain "__vx_"
+  // (init_block marks those noinline). CUPBOP_EXTERN_LOCAL_ALLOC=1 keeps the old call.
   FunctionCallee vxAlloc = M->getOrInsertFunction(
-      "vx_local_alloc", FunctionType::get(I8Ptr, {I32}, false));
+      std::getenv("CUPBOP_EXTERN_LOCAL_ALLOC") ? "vx_local_alloc" : "__cupbop_vx_local_alloc",
+      FunctionType::get(I8Ptr, {I32}, false));
   FunctionCallee vxBarrier = M->getOrInsertFunction(
       "vx_barrier", FunctionType::get(Type::getVoidTy(C), {I32, I32}, false));
 
@@ -597,7 +665,14 @@ void mem_share2local(llvm::Module *M) {
 
     // If there is no first barrier: handle immediately in entry (do NOT add group_off)
     if (!FirstBarrier) {
-      IRBuilder<> B(&*EntryBB->getFirstInsertionPt());
+      // Insert the local-memory prologue AFTER the leading allocas. insert_sync's
+      // built-in entry barrier goes before the first non-alloca/load/cast
+      // instruction; a vx_local_alloc call at the very top would pull every
+      // alloca behind that barrier and into the first warp-loop region
+      // (schedule 0/1), breaking dominance ("alloca does not dominate all uses").
+      auto EntryIP = EntryBB->getFirstInsertionPt();
+      while (EntryIP != EntryBB->end() && isa<AllocaInst>(&*EntryIP)) ++EntryIP;
+      IRBuilder<> B(&*EntryIP);
 
       // static layout
       struct Item { GlobalVariable* GV; uint32_t off; };
@@ -618,6 +693,8 @@ void mem_share2local(llvm::Module *M) {
         dynAlign = std::max<uint64_t>(dynAlign, DL.getABITypeAlign(AT->getElementType()).value());
       }
       uint32_t staticAligned = alignTo(staticBytes, dynAlign);
+      // CUPBOP_SMEM_RESERVE_DROP (smem_reserve.cpp): the proven-untouched prefix of the area (0 when off)
+      const uint32_t drop = smem_reserve_drop_bytes(F, layout, usedDynamic, staticAligned);
 
       // FIX (huffman SCHE_2 LMEM=1 wrap bug, May 13 2026): log per-kernel static
       // lmem size so generate_wrapper.cpp can emit a kernel_lmem_sizes[] table
@@ -628,16 +705,15 @@ void mem_share2local(llvm::Module *M) {
         // then subsequent writes append via the same stream. Across
         // re-invocations of the compiler, the static is reinitialized and the
         // file is truncated fresh.
-        static std::ofstream lmem_log("kernel_lmem.log");
-        lmem_log << F.getName().str() << " " << staticAligned << "\n";
-        lmem_log.flush();
+        kernel_lmem_log() << F.getName().str() << " " << staticAligned - drop << "\n";
+        kernel_lmem_log().flush();
       }
 
       Value *dynBytes = ConstantInt::get(I32, 0);
       if (!usedDynamic.empty() && DynSizeGV)
         dynBytes = B.CreateLoad(I32, DynSizeGV, "dyn_bytes");
 
-      Value *stride = B.CreateAdd(ConstantInt::get(I32, staticAligned), dynBytes, "total_stride");
+      Value *stride = B.CreateAdd(ConstantInt::get(I32, staticAligned - drop), dynBytes, "total_stride");
 
       // base_group = vx_local_alloc(stride)  // ★ internally already applies gid*stride
       Value *bgrp = B.CreateCall(vxAlloc, {stride}, "__local_group_i8");
@@ -646,14 +722,14 @@ void mem_share2local(llvm::Module *M) {
       DenseMap<GlobalVariable*, Value*> repl;
       for (auto &it : layout) {
         auto *GV = it.GV;
-        Value *p = B.CreateGEP(I8, bgrp, ConstantInt::get(I32, it.off), GV->getName()+".i8");
+        Value *p = B.CreateGEP(I8, bgrp, ConstantInt::getSigned(I32, (int64_t)it.off - (int64_t)drop), GV->getName()+".i8");
         Value *t = B.CreatePointerCast(p, PointerType::get(GV->getValueType(), GV->getType()->getAddressSpace()),
                                        GV->getName()+".ptr");
         repl[GV] = t;
       }
       // replace dynamics
       if (!usedDynamic.empty()) {
-        Value *dynBase = B.CreateGEP(I8, bgrp, ConstantInt::get(I32, staticAligned), "dyn_base_i8");
+        Value *dynBase = B.CreateGEP(I8, bgrp, ConstantInt::get(I32, staticAligned - drop), "dyn_base_i8");
         for (auto *GV : usedDynamic) {
           Value *t = B.CreatePointerCast(dynBase, GV->getType(), GV->getName()+".dynptr");
           repl[GV] = t;
@@ -694,6 +770,10 @@ void mem_share2local(llvm::Module *M) {
     IRBuilder<> IB_Entry(EntryBB);
     auto mkIsZero = [&](GlobalVariable *GV, const char *nm) -> Value* {
       if (!GV) return ConstantInt::get(I1, 1); // if that axis does not exist, assume zero
+      // thread_id_x/y are never written on the 1:1 and core-mapping schedules (zero in every thread), so every
+      // thread already took the allocation path; with the TLS copies gone (sreg_from_csr) say so directly.
+      // vx_local_alloc only reads the CTA's local-memory CSR, so each thread computing it is harmless.
+      if (sreg_from_csr()) return ConstantInt::get(I1, 1);
       Value *p = IB_Entry.CreateCall(tlsAddr(GV), {GV});
       Value *v = IB_Entry.CreateLoad(I32, p, nm);
       return IB_Entry.CreateICmpEQ(v, ConstantInt::get(I32, 0));
@@ -731,20 +811,21 @@ void mem_share2local(llvm::Module *M) {
       dynAlign = std::max<uint64_t>(dynAlign, DL.getABITypeAlign(AT->getElementType()).value());
     }
     uint32_t staticAligned = alignTo(staticBytes, dynAlign);
+    // CUPBOP_SMEM_RESERVE_DROP (smem_reserve.cpp): the proven-untouched prefix of the area (0 when off)
+    const uint32_t drop = smem_reserve_drop_bytes(F, layout, usedDynamic, staticAligned);
 
     // FIX (huffman SCHE_2 LMEM=1 wrap bug, May 13 2026): log per-kernel static
     // lmem size. See no-barrier branch above for context.
     {
-      static std::ofstream lmem_log("kernel_lmem.log", std::ios::app);
-      lmem_log << F.getName().str() << " " << staticAligned << "\n";
-      lmem_log.flush();
+      kernel_lmem_log() << F.getName().str() << " " << staticAligned - drop << "\n";
+      kernel_lmem_log().flush();
     }
 
     Value *dynBytes = ConstantInt::get(I32, 0);
     if (!usedDynamic.empty() && DynSizeGV)
       dynBytes = IB_Alloc.CreateLoad(I32, DynSizeGV, "dyn_bytes");
 
-    Value *stride = IB_Alloc.CreateAdd(ConstantInt::get(I32, staticAligned), dynBytes, "total_stride");
+    Value *stride = IB_Alloc.CreateAdd(ConstantInt::get(I32, staticAligned - drop), dynBytes, "total_stride");
 
     // base_group = vx_local_alloc(stride)  // ★ internally already applies gid*stride
     Value *bgrp = IB_Alloc.CreateCall(vxAlloc, {stride}, "__local_group_i8");
@@ -766,7 +847,7 @@ void mem_share2local(llvm::Module *M) {
     // create replacement pointers for statics
     for (auto &it : layout) {
       auto *GV = it.GV;
-      Value *pi8 = IB_After.CreateGEP(I8, bgrp_all, ConstantInt::get(I32, it.off), GV->getName()+".i8");
+      Value *pi8 = IB_After.CreateGEP(I8, bgrp_all, ConstantInt::getSigned(I32, (int64_t)it.off - (int64_t)drop), GV->getName()+".i8");
       Value *tp  = IB_After.CreatePointerCast(
                       pi8,
                       PointerType::get(GV->getValueType(), GV->getType()->getAddressSpace()),
@@ -775,7 +856,7 @@ void mem_share2local(llvm::Module *M) {
     }
     // create replacement pointer(s) for dynamic region (base + staticAligned → [0 x T]*)
     if (!usedDynamic.empty()) {
-      Value *dynBase = IB_After.CreateGEP(I8, bgrp_all, ConstantInt::get(I32, staticAligned), "dyn_base_i8");
+      Value *dynBase = IB_After.CreateGEP(I8, bgrp_all, ConstantInt::get(I32, staticAligned - drop), "dyn_base_i8");
       for (auto *GV : usedDynamic) {
         Value *tp = IB_After.CreatePointerCast(dynBase, GV->getType(), GV->getName()+".dynptr");
         repl[GV] = tp;
@@ -808,7 +889,7 @@ void mem_constant2global(llvm::Module *M, std::ofstream &fout) {
   llvm::Type *Int64T = Type::getInt64Ty(*C);
   llvm::Type *Int8T = Type::getInt8Ty(*C);
 
-  std::map<GlobalVariable *, GlobalVariable *> corresponding_global_memory;
+  llvm::MapVector<GlobalVariable *, GlobalVariable *> corresponding_global_memory;
   std::set<llvm::Instruction *> need_remove;
   std::set<GlobalVariable *> need_remove_constant_memory;
 
