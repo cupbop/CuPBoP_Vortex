@@ -177,6 +177,8 @@ int main(int argc, char **argv) {
   prepare_byval_args(program);  // by-value struct parameters -> their launch slots (CUPBOP_BYVAL_ARGS=0: off)
   // CuLifter's per-thread copy of the parameters (param_local): loads read the parameters (C plan; before every
   // schedule-specific pass, so the core mapping does not replicate the buffer per logical-warp slot)
+  const bool lift_scalarize = lift_scalarize_wanted(program);   // asked while param_local, a mark of a lifted module, is there
+  const bool lift_frame = lift_frame_wanted(program);           // CUPBOP_LIFT_FRAME, asked here for the same reason
   forward_param_buffer_copies(program);
   // __syncthreads_and / _or / _count (CuLifter: BAR.RED) -> barrier + shared-memory reduction
   lower_barrier_reductions(program);
@@ -406,6 +408,7 @@ int main(int argc, char **argv) {
 
   fold_bitreverse_i1(program); // after the -O3 of performance_optimization, which creates them
   scalarize_i1_vector_bitcasts(program); // after that -O3 too (lifted_ir.cpp)
+  if (lift_scalarize) scalarize_lifted_vectors(program); // CUPBOP_LIFT_SCALARIZE (default 0): the vector loads that -O3 left in a lifted module (lifted_ir.cpp)
   fuse_wmma_k16_pairs(program); // CUPBOP_WMMA_FUSE: two CUDA wmma k16 steps -> one k32 TCU op (tool.cpp)
   fuse_mx_scale_copies(program);
   merge_adjacent_barriers(program); // CUPBOP_BAR_MERGE: back-to-back CTA barriers (tool.cpp)
@@ -417,6 +420,7 @@ int main(int argc, char **argv) {
   fast_entry_finalize_wrapper(program); // CUPBOP_FAST_ENTRY: kernel_main stores only what the module reads
   cta_loop_finalize_wrapper(); // CUPBOP_CTA_LOOP: kernel_main takes the wrapper with the loop
   describe_dyn_stack(program); // CUPBOP_SP_SKEW: launch-time bounds of run-time sized stack arrays, cupbop_dyn_stack.txt
+  if (lift_frame) shrink_lifted_frame(program); // CUPBOP_LIFT_FRAME (default 0): last, nothing re-optimises behind it (lifted_ir.cpp)
   launch_fix_collect(program); // before the module is written: kernel.bc does not carry the marks
   DumpModule(program, argv[2]);
   launch_fix_write();

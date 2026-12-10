@@ -20,7 +20,7 @@
 using namespace llvm;
 namespace {
 constexpr unsigned C0 = 17;   // lo.wmma(ptr frag, a0..7, b0..7, c0..7): first C argument
-bool isW(const Value *V) { auto *C = dyn_cast<CallInst>(V); return C && C->getCalledFunction() && C->getCalledFunction()->getName() == "lo.wmma"; }
+bool isW(const Value *V) { auto *C = dyn_cast<CallInst>(V); return C && C->getCalledFunction() && (C->getCalledFunction()->getName() == "lo.wmma" || C->getCalledFunction()->getName() == "lo.wmma.bf16"); }   // lo.wmma.bf16: only present when bf16 mma were grouped (lo-mma<lane-eval> or LO_MMA_BF16=1)
 bool isZero(Value *V) { auto *C = dyn_cast<Constant>(V); return C && C->isNullValue(); }
 SmallVector<ExtractValueInst *, 2> ds(CallInst *W, unsigned i) {
   SmallVector<ExtractValueInst *, 2> r;

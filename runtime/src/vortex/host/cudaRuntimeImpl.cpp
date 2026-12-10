@@ -1683,6 +1683,96 @@ static void cupbop_perf_snap(vx_device_h dev, CupbopPerfSnap &S) {
     sum_reps(K, "dxa.gmem_dedup", VX_CSR_MPM_DXA_GMEM_DEDUP, cpc);   sum_reps(K, "dxa.lmem_writes", VX_CSR_MPM_DXA_LMEM_WRITES, cpc);
     sum_reps(K, "dxa.gmem_lt", VX_CSR_MPM_DXA_GMEM_LT, cpc);         sum_reps(K, "dxa.noslot_stalls", VX_CSR_MPM_DXA_NOSLOT_STALLS, cpc);
   }
+  // ── Counters of the DTCU / DSE Vortex tree (branch dtcu): each group is read only when the build's VX_types.h
+  // defines it, so other trees get the record above unchanged. The set and the scopes are those of the vortex_dse
+  // harness (capture_launch_stats in vortex_dse/host/host_run.h, printed there as [MOTI_CNT]). Groups that the
+  // hardware resets separately have their own name prefix (the restart decision above is taken per prefix).
+#ifdef VX_CSR_MPM_STACK_STORES
+  sum_cores(C, "core.stack_stores", VX_CSR_MPM_STACK_STORES);
+  for (uint32_t c = 0; c < nc; ++c) {   // per core: the harness reports core 0 alone and loads_c<i> / load_lt_c<i>
+    const std::string k = "_c" + std::to_string(c);
+    S.v.push_back({"core.loads" + k, q(C, VX_CSR_MPM_LOADS, c)});
+    S.v.push_back({"core.load_lt" + k, q(C, VX_CSR_MPM_LOAD_LT, c)});
+    S.v.push_back({"core.stores" + k, q(C, VX_CSR_MPM_STORES, c)});
+  }
+#endif
+#ifdef VX_CSR_MPM_L2CACHE_WRITE_NOFETCH
+  if (isa & VX_ISA_EXT_L2CACHE) sum_reps(VX_DCR_MPM_CLASS_L2CACHE, "l2.write_nofetch", VX_CSR_MPM_L2CACHE_WRITE_NOFETCH, cpc);
+#endif
+#ifdef VX_CSR_MPM_L2CACHE_PIPE_CAP
+  if (isa & VX_ISA_EXT_L2CACHE) {
+    const uint32_t K = VX_DCR_MPM_CLASS_L2CACHE;
+    sum_reps(K, "l2pipe.cap", VX_CSR_MPM_L2CACHE_PIPE_CAP, cpc); sum_reps(K, "l2pipe.head", VX_CSR_MPM_L2CACHE_PIPE_HEAD, cpc);
+    sum_reps(K, "l2pipe.slot", VX_CSR_MPM_L2CACHE_PIPE_SLOT, cpc);
+  }
+#endif
+#if defined(VX_DCR_MPM_CLASS_L2RQ) && defined(VX_CSR_MPM_L2RQ_GRANT_CORE)
+  if (isa & VX_ISA_EXT_L2CACHE) {   // L2 requests per requester: four consecutive CSRs per group (core, dxa, dtcuc, dtcus)
+    static const char *const who[4] = {"core", "dxa", "dtcuc", "dtcus"};
+    const struct { const char *name; uint32_t csr; } groups[] = {
+        {"grant", VX_CSR_MPM_L2RQ_GRANT_CORE}, {"lostc", VX_CSR_MPM_L2RQ_LOSTC_CORE}, {"loste", VX_CSR_MPM_L2RQ_LOSTE_CORE},
+        {"block", VX_CSR_MPM_L2RQ_BLOCK_CORE}, {"miss", VX_CSR_MPM_L2RQ_MISS_CORE}, {"xevict", VX_CSR_MPM_L2RQ_XEVICT_CORE},
+        {"evicted", VX_CSR_MPM_L2RQ_EVICTED_CORE}};
+    for (const auto &g : groups)
+      for (uint32_t r = 0; r < 4; ++r)
+        sum_reps(VX_DCR_MPM_CLASS_L2RQ, (std::string("l2rq.") + g.name + "_" + who[r]).c_str(), g.csr + r, cpc);
+  }
+#endif
+#ifdef VX_CSR_MPM_DCACHE_ARB_GRANT_CORE
+  if (isa & VX_ISA_EXT_DCACHE) {   // socket scope: the dcache port arbiter (core vs DTCU), the DTCU store arbiter, the L2 crossbar ports
+    const uint32_t K = VX_DCR_MPM_CLASS_DCACHE;
+    const struct { const char *name; uint32_t csr; } socket[] = {
+        {"dcarb.grant_core", VX_CSR_MPM_DCACHE_ARB_GRANT_CORE}, {"dcarb.grant_dtcu", VX_CSR_MPM_DCACHE_ARB_GRANT_DTCU},
+        {"dcarb.lost_core", VX_CSR_MPM_DCACHE_ARB_LOST_CORE},   {"dcarb.lost_dtcu", VX_CSR_MPM_DCACHE_ARB_LOST_DTCU},
+        {"dcarb.block_core", VX_CSR_MPM_DCACHE_ARB_BLOCK_CORE}, {"dcarb.block_dtcu", VX_CSR_MPM_DCACHE_ARB_BLOCK_DTCU},
+        {"dsarb.grant", VX_CSR_MPM_DCACHE_DSARB_GRANT}, {"dsarb.lost", VX_CSR_MPM_DCACHE_DSARB_LOST}, {"dsarb.block", VX_CSR_MPM_DCACHE_DSARB_BLOCK},
+        {"dcdtcu.reads", VX_CSR_MPM_DCACHE_DTCU_READS}, {"dcdtcu.writes", VX_CSR_MPM_DCACHE_DTCU_WRITES},
+        {"dcdtcu.miss_r", VX_CSR_MPM_DCACHE_DTCU_MISS_R}, {"dcdtcu.miss_w", VX_CSR_MPM_DCACHE_DTCU_MISS_W},
+        {"l2xbar.grant_p0", VX_CSR_MPM_DCACHE_L2XBAR_GRANT_P0}, {"l2xbar.grant_p1", VX_CSR_MPM_DCACHE_L2XBAR_GRANT_P0 + 1},
+        {"l2xbar.lost_p0", VX_CSR_MPM_DCACHE_L2XBAR_LOST_P0},   {"l2xbar.lost_p1", VX_CSR_MPM_DCACHE_L2XBAR_LOST_P0 + 1},
+        {"l2xbar.full_p0", VX_CSR_MPM_DCACHE_L2XBAR_FULL_P0},   {"l2xbar.full_p1", VX_CSR_MPM_DCACHE_L2XBAR_FULL_P0 + 1}};
+    for (const auto &x : socket) sum_reps(K, x.name, x.csr, ss);
+  }
+#endif
+#ifdef VX_CSR_MPM_DXA_STORES
+  if (isa & VX_ISA_EXT_DXA) {
+    const uint32_t K = VX_DCR_MPM_CLASS_DXA;
+    sum_reps(K, "dxa.gmem_writes", VX_CSR_MPM_DXA_GMEM_WRITES, cpc); sum_reps(K, "dxa.lmem_reads", VX_CSR_MPM_DXA_LMEM_READS, cpc);
+    sum_reps(K, "dxa.stores", VX_CSR_MPM_DXA_STORES, cpc);           sum_reps(K, "dxa.store_lt", VX_CSR_MPM_DXA_STORE_LT, cpc);
+    sum_reps(K, "dxa.busy", VX_CSR_MPM_DXA_BUSY, cpc);               sum_reps(K, "dxa.load_qwait", VX_CSR_MPM_DXA_LOAD_QWAIT, cpc);
+    sum_reps(K, "dxa.store_qwait", VX_CSR_MPM_DXA_STORE_QWAIT, cpc);
+  }
+#endif
+#if defined(VX_CSR_MPM_DTCU_OP_REQS) && defined(VX_DCR_MPM_CLASS_DTCU_SOCKET) && defined(VX_DCR_MPM_CLASS_DTCU_CLUSTER)
+  {   // the decoupled tensor units: one per socket (dtcus.*) and one per cluster (dtcuc.*)
+    const struct { const char *name; uint32_t csr; } ctr[] = {
+        {"op_reqs", VX_CSR_MPM_DTCU_OP_REQS}, {"out_reqs", VX_CSR_MPM_DTCU_OUT_REQS}, {"compute", VX_CSR_MPM_DTCU_COMPUTE},
+        {"next_k_load_stall", VX_CSR_MPM_DTCU_NEXT_K_LOAD_STALL}, {"tma_mem_wait", VX_CSR_MPM_DTCU_TMA_MEM_WAIT},
+        {"tma_buf_starve", VX_CSR_MPM_DTCU_TMA_BUF_STARVE}, {"tma_op_fill", VX_CSR_MPM_DTCU_TMA_OP_FILL},
+        {"tma_addrgen", VX_CSR_MPM_DTCU_TMA_ADDRGEN}, {"tma_store_issue_stall", VX_CSR_MPM_DTCU_TMA_STORE_ISSUE_STALL},
+        {"store_drain", VX_CSR_MPM_DTCU_STORE_DRAIN}, {"smem_read_model", VX_CSR_MPM_DTCU_SMEM_READ_MODEL},
+        {"next_tile_load_stall", VX_CSR_MPM_DTCU_NEXT_TILE_LOAD_STALL}, {"prev_tile_store_stall", VX_CSR_MPM_DTCU_PREV_TILE_STORE_STALL},
+        {"desc_wait", VX_CSR_MPM_DTCU_DESC_WAIT}, {"busy", VX_CSR_MPM_DTCU_BUSY}, {"tma_acc_init", VX_CSR_MPM_DTCU_TMA_ACC_INIT},
+        {"instr_tcu", VX_CSR_MPM_DTCU_INSTR_TCU}, {"tma_win_full", VX_CSR_MPM_DTCU_TMA_WIN_FULL},
+        {"tma_done_block", VX_CSR_MPM_DTCU_TMA_DONE_BLOCK}, {"tma_port_block", VX_CSR_MPM_DTCU_TMA_PORT_BLOCK},
+        {"tma_tail_wait", VX_CSR_MPM_DTCU_TMA_TAIL_WAIT}, {"tma_fill_backlog", VX_CSR_MPM_DTCU_TMA_FILL_BACKLOG},
+        {"tma_lat_sum", VX_CSR_MPM_DTCU_TMA_LAT_SUM}, {"tma_k0_lat_sum", VX_CSR_MPM_DTCU_TMA_K0_LAT_SUM},
+        {"pf_reqs", VX_CSR_MPM_DTCU_PF_REQS}, {"pf_dropped", VX_CSR_MPM_DTCU_PF_DROPPED}, {"pf_lat_sum", VX_CSR_MPM_DTCU_PF_LAT_SUM},
+        {"done_pend", VX_CSR_MPM_DTCU_DONE_PEND}, {"acc_overlap", VX_CSR_MPM_DTCU_ACC_OVERLAP}};
+    const struct { const char *prefix; uint32_t cls; uint64_t group; } scope[] = {
+        {"dtcus.", VX_DCR_MPM_CLASS_DTCU_SOCKET, ss}, {"dtcuc.", VX_DCR_MPM_CLASS_DTCU_CLUSTER, cpc}};
+    for (const auto &sc : scope) {
+      uint64_t busy_max = 0, active = 0;
+      for (uint64_t c = 0; c < nc; c += sc.group) {
+        const uint64_t b = q(sc.cls, VX_CSR_MPM_DTCU_BUSY, (uint32_t)c);
+        busy_max = std::max(busy_max, b); active += b > 0;
+      }
+      for (const auto &x : ctr) sum_reps(sc.cls, (std::string(sc.prefix) + x.name).c_str(), x.csr, sc.group);
+      S.v.push_back({std::string(sc.prefix) + "busy_max", busy_max});
+      S.v.push_back({std::string(sc.prefix) + "active", active});
+    }
+  }
+#endif
 }
 static CupbopPerfSnap g_cupbop_perf_pre;
 static void cupbop_perf_pre(DeviceContext *DC) {

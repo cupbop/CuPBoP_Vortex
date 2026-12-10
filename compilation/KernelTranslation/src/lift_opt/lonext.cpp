@@ -118,7 +118,18 @@ struct LoHext : PassInfoMixin<LoHext> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     if (!envI("LO_HEXT", 2)) return PreservedAnalyses::all();
     unsigned n = 0; LLVMContext &C = M.getContext(); Type *F32 = Type::getFloatTy(C), *I16 = Type::getInt16Ty(C), *I32 = Type::getInt32Ty(C);
+    unsigned nc = 0;
     for (Function &F : M) { if (F.isDeclaration() || F.getName().starts_with("lo.")) continue;
+      // LO_HEXT_FCMP=1 (default off, 2026-12-07): a scalar fcmp on half operands is done on the operands extended to float. lo-half makes such compares
+      // float ones, but the instcombine between lo-mma and this pass narrows fcmp(fpext a, fpext b) back to half, and the backend then promotes both
+      // operands with __extendhfsf2 calls (cuBLASLt relu kernels: 128 threshold compares, 153 call sites in the epilogue). fpext is exact, so the
+      // result is the same for every predicate. The fpext made here are inlined by the loop below, one per value and block.
+      if (envI("LO_HEXT_FCMP", 0)) for (BasicBlock &BB : F) { std::map<Value *, Value *> ext;
+        for (Instruction &I : make_early_inc_range(BB)) if (auto *Cm = dyn_cast<FCmpInst>(&I)) if (Cm->getOperand(0)->getType()->isHalfTy()) {
+          IRBuilder<> Q(Cm); Value *e[2];
+          for (unsigned k = 0; k < 2; ++k) { Value *o = Cm->getOperand(k); auto it = ext.find(o); e[k] = it != ext.end() ? it->second : (ext[o] = Q.CreateFPExt(o, F32)); }
+          Value *N = Q.CreateFCmp(Cm->getPredicate(), e[0], e[1]); if (auto *NI = dyn_cast<Instruction>(N)) NI->copyFastMathFlags(Cm);
+          Cm->replaceAllUsesWith(N); Cm->eraseFromParent(); nc++; } }
       for (BasicBlock &BB : F) for (Instruction &I : make_early_inc_range(BB)) if (auto *X = dyn_cast<FPExtInst>(&I)) if (X->getSrcTy()->isHalfTy() && X->getType()->isFloatTy()) {
         IRBuilder<> Q(X); const int mode = envI("LO_HEXT", 2);
         Value *z = Q.CreateZExt(Q.CreateBitCast(X->getOperand(0), I16), I32), *t = Q.CreateShl(z, 16), *r;
@@ -147,7 +158,8 @@ struct LoHext : PassInfoMixin<LoHext> {
         X->replaceAllUsesWith(r); X->eraseFromParent(); n++;
       } }
     if (n) errs() << "lo-hext: " << n << " fpext half inlined\n";
-    return n ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    if (nc) errs() << "lo-hext: " << nc << " half compares done in float\n";
+    return n || nc ? PreservedAnalyses::none() : PreservedAnalyses::all();
   }
 };
 // lo-shfl: warp shuffles of loop invariant values (full mask, invariant index) leave the loop: the lift's ldmatrix lowering leaves them in the main loop and shuffles are convergent,

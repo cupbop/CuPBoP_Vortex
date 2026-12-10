@@ -534,6 +534,10 @@ static bool analyse(Ctx &X, std::vector<Acc> &A, Plan &P, unsigned n, int Sn) {
     if (auto *C = dyn_cast<CallInst>(&I)) {
       if (isCp(C) || isLdsm(C) || isa<IntrinsicInst>(C)) { if (isBarRed(C)) { X.why = "barrier reduction in the main loop"; return false; } continue; }
       if (asmHas(C, "activemask")) continue;
+      // The copy-group bookkeeping that newer CuLifter output keeps as inline asm in the main loop (cuBLASLt 12.1 kernels: LDGDEPBAR ->
+      // cp.async.commit_group, DEPBAR.LE -> cp.async.wait_group N). The folded ring copies synchronously, so they order nothing here; the
+      // translator later erases commit_group and turns wait_group into a fence that emits no instruction (2026-12-07).
+      if (asmHas(C, "cp.async.commit_group") || asmHas(C, "cp.async.wait_group") || asmHas(C, "cp.async.wait_all")) continue;
       if (!C->onlyReadsMemory() && !C->doesNotAccessMemory()) { X.why = "call with side effects in the main loop"; return false; }
     } else if (auto *S = dyn_cast<StoreInst>(&I)) {
       if (!isa<AllocaInst>(getUnderlyingObject(S->getPointerOperand()))) { X.why = "store in the main loop"; return false; }

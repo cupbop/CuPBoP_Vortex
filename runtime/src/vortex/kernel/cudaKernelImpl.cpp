@@ -1591,6 +1591,20 @@ static inline void __cupbop_wgmma_commit_completed_group(unsigned queue) {
   });
 }
 
+// Whether the Vortex tree's wgmma_context has the asynchronous tile op and its named groups (wgmma_async,
+// wgmma_async_commit<Queue>, the group control instruction funct3 = 4). Trees with wgmma_sync only (the dtcu
+// tree, v3.0-502) complete each tile op before the next instruction: the native path then issues wgmma_sync and
+// publishes nothing, because there is no group queue in the hardware. The translator must not emit the group
+// control instructions for such a tree.
+template <class W, class = void> struct __cupbop_wgmma_has_async : std::false_type {};
+template <class W>
+struct __cupbop_wgmma_has_async<
+    W, std::void_t<decltype(W::wgmma_async(std::declval<typename W::fragment_acc &>(),
+                                           std::declval<const decltype(vt::vx_make_smem_desc((uint32_t *)nullptr, 32)) &>(),
+                                           std::declval<const decltype(vt::vx_make_smem_desc((uint32_t *)nullptr, 32)) &>(),
+                                           std::declval<typename W::fragment_acc &>()))>>
+    : std::true_type {};
+
 // Each warp owns 16 rows. A final N=8 tile uses half of the native 16-column
 // tile, with no B or accumulator accesses outside the source PTX tile.
 // acc: N/2 fp32 per thread, in/out, PTX accumulator layout
@@ -1657,12 +1671,16 @@ static inline void __cupbop_wgmma_m64nNk16_impl(int n_cols, uint64_t desc_a, uin
           native_c.data[2 * (r & 3) + (r >> 2)] = fc.data[r];
         const auto native_a = vt::vx_make_smem_desc(scratch, 32);
         const auto native_b = vt::vx_make_smem_desc(staged_b, 32);
-        if (tagged_commit) {
-          __cupbop_wgmma_dispatch_queue(commit_queue, [&](auto queue) {
-            WCTX::template wgmma_async_commit<decltype(queue)::value>(native_d, native_a, native_b, native_c);
-          });
+        if constexpr (__cupbop_wgmma_has_async<WCTX>::value) {
+          if (tagged_commit) {
+            __cupbop_wgmma_dispatch_queue(commit_queue, [&](auto queue) {
+              WCTX::template wgmma_async_commit<decltype(queue)::value>(native_d, native_a, native_b, native_c);
+            });
+          } else {
+            WCTX::wgmma_async(native_d, native_a, native_b, native_c);
+          }
         } else {
-          WCTX::wgmma_async(native_d, native_a, native_b, native_c);
+          WCTX::wgmma_sync(native_d, native_a, native_b, native_c); // synchronous tree: complete at this instruction
         }
         for (int r = 0; r < 8; ++r)
           fd.data[r] = native_d.data[2 * (r & 3) + (r >> 2)];
@@ -1675,10 +1693,12 @@ static inline void __cupbop_wgmma_m64nNk16_impl(int n_cols, uint64_t desc_a, uin
                   0.f, 0.f, 0.f, 0.f}};
       CTX::mma_sync(fd, fa, fb, fc);
       if constexpr (has_native) {
-        if (tagged_commit) {
-          // Large CTA scratch offsets cannot use a native WGMMA descriptor.
-          // Publish the original tagged group even for this synchronous tile.
-          __cupbop_wgmma_commit_completed_group(commit_queue);
+        if constexpr (__cupbop_wgmma_has_async<WCTX>::value) {
+          if (tagged_commit) {
+            // Large CTA scratch offsets cannot use a native WGMMA descriptor.
+            // Publish the original tagged group even for this synchronous tile.
+            __cupbop_wgmma_commit_completed_group(commit_queue);
+          }
         }
       }
     }
@@ -1703,10 +1723,22 @@ extern "C" __attribute__((always_inline)) void __cupbop_wgmma_m64nNk16_bf16f32(i
   __cupbop_wgmma_m64nNk16_impl<tcu_ctx_bf16>(n_cols, desc_a, desc_b, scale_d, warp_in_wg, acc, transpose);
 }
 #if defined(VX_CFG_TCU_WGMMA_ENABLE) && defined(VX_CFG_EXT_A_ENABLE)
+// The group state lives in CTA shared memory, i.e. Vortex local memory, and a tree with wgmma_sync only (the dtcu
+// tree, v3.0-502) has no atomics there: its RTL strips the AMO bits on the local path (VX_lmem_switch.sv) and its
+// SimX sends the AMO to the LMEM bank as a plain store that never answers (local_mem_switch.cpp asserts "AMO on
+// Shared (LMEM) is unsupported in this build" in a debug build), so the amoadd below never retires there. For such
+// a tree the rendezvous uses one arrival counter per warp, groups[warp], written only by that warp with plain
+// stores: rendezvous n of a warp returns once the four counters of its warp group have reached n (32 words, 32 warps).
+using __cupbop_wgmma_group_ctx = vt::wgmma_context<32, vt::fp16, vt::fp32>;
 extern "C" __attribute__((noinline, convergent)) void __cupbop_wgmma_group_init(uint32_t *groups) {
   const unsigned __UNIFORM__ warp = csr_read_nv(VX_CSR_CTA_RANK);
-  if (!(warp & 3u) && vx_thread_id() == 0)
-    __atomic_store_n(groups + (warp >> 2), 0u, __ATOMIC_RELAXED);
+  if constexpr (__cupbop_wgmma_has_async<__cupbop_wgmma_group_ctx>::value) {
+    if (!(warp & 3u) && vx_thread_id() == 0)
+      __atomic_store_n(groups + (warp >> 2), 0u, __ATOMIC_RELAXED);
+  } else {
+    if (vx_thread_id() == 0)
+      __atomic_store_n(groups + warp, 0u, __ATOMIC_RELAXED);
+  }
   vx_fence();
   // CTA entry runs before any thread exits and before any WGMMA or TMA phase.
   vx_barrier(csr_read_nv(VX_CSR_CTA_ID), csr_read_nv(VX_CSR_CTA_SIZE));
@@ -1717,13 +1749,24 @@ extern "C" __attribute__((noinline, convergent)) void __cupbop_wgmma_group_sync(
   if ((warp | 3u) >= csr_read_nv(VX_CSR_CTA_SIZE) || vx_active_threads() != 0xFFFFFFFFu)
     __builtin_trap();
   if (vx_thread_id() == 0) {
-    uint32_t *state = groups + (warp >> 2);
-    // Low two bits count arrivals. A new generation prevents a faster warp
-    // from overwriting a completion that a peer has yet to observe.
-    const uint32_t old = __atomic_fetch_add(state, 1u, __ATOMIC_ACQ_REL);
-    if ((old & 3u) != 3u) {
-      const uint32_t generation = old >> 2;
-      while ((__atomic_load_n(state, __ATOMIC_ACQUIRE) >> 2) == generation) {}
+    if constexpr (__cupbop_wgmma_has_async<__cupbop_wgmma_group_ctx>::value) {
+      uint32_t *state = groups + (warp >> 2);
+      // Low two bits count arrivals. A new generation prevents a faster warp
+      // from overwriting a completion that a peer has yet to observe.
+      const uint32_t old = __atomic_fetch_add(state, 1u, __ATOMIC_ACQ_REL);
+      if ((old & 3u) != 3u) {
+        const uint32_t generation = old >> 2;
+        while ((__atomic_load_n(state, __ATOMIC_ACQUIRE) >> 2) == generation) {}
+      }
+    } else {
+      uint32_t *peers = groups + (warp & ~3u);
+      const uint32_t arrival = __atomic_load_n(groups + warp, __ATOMIC_RELAXED) + 1u;
+      __atomic_store_n(groups + warp, arrival, __ATOMIC_RELEASE);
+      // A peer that already left this rendezvous may be one arrival ahead, hence the signed distance.
+      auto reached = [&](unsigned peer) {
+        return (int32_t)(__atomic_load_n(peers + peer, __ATOMIC_ACQUIRE) - arrival) >= 0;
+      };
+      while (!(reached(0) & reached(1) & reached(2) & reached(3))) {}
     }
   }
   vx_wsync();

@@ -154,7 +154,19 @@ static __attribute__((always_inline)) inline void cupbop_tma_dxa_issue_meta(uint
     register uint32_t rs1 __asm__("x31") = a0;
     __asm__ volatile(".insn r %0, 0, %1, x0, %2, x0\n\t" : : "i"(RISCV_CUSTOM0), "i"(0x3), "r"(rs1) : "memory");
   } else {
+#ifdef __VX_WGATHER_IN
     const uint32_t a1 = (uint32_t)__VX_WGATHER_IN("x30", 0, (size_t)c2, (size_t)c3, (size_t)c4, (size_t)peers);
+#else
+    // Vortex trees that predate the x31/x30 operand binding of vx_intrinsics.h (the dtcu tree, v3.0-502): the same
+    // WGATHER instruction (CUSTOM1 r4, source lane 0) with its destination pinned to x30 here.
+    uint32_t a1;
+    {
+      register size_t gathered __asm__("x30") = (size_t)c2;
+      __asm__ volatile(".insn r4 %1, 0, 0, %0, %2, %3, %4" : "+r"(gathered)
+                       : "i"(RISCV_CUSTOM1), "r"((size_t)c3), "r"((size_t)c4), "r"((size_t)peers));
+      a1 = (uint32_t)gathered;
+    }
+#endif
     register uint32_t rs1 __asm__("x31") = a0;
     register uint32_t rs2 __asm__("x30") = a1;
     __asm__ volatile(".insn r %0, 0, %1, x0, %2, %3\n\t" : : "i"(RISCV_CUSTOM0), "i"(0x3), "r"(rs1), "r"(rs2)

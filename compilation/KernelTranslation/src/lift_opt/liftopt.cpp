@@ -49,6 +49,33 @@ static bool isConstZero(Value *V) { auto *C = dyn_cast<Constant>(peel(V)); retur
 
 // ---- per-function lane context: lane-derived values, built once per basic block ---------------------------------------
 Value *loLaneEval(IRBuilder<> &Q, Value *V, Value *tid);   // lopass.cpp
+// LO_MMA_BF16=1 (default off): the plain pipeline (lifted library kernels) also groups bf16 mma into __lo_wmma_bf16, as lo-mma<lane-eval>
+// does for Triton input. Off: bf16 mma stay calls and the translator lowers them one by one (the behaviour before 2026-12-07).
+static bool loBf16() { static bool b = envOn("LO_MMA_BF16", false); return b; }
+// LO_TRANS_PACK=1 (default off): a word of a transposed ldmatrix (its two halves sit in two rows) is read with the packed-halfword load of the
+// Vortex LSU (vx_packlh_f in vx_intrinsics.h: one macro-op, result in an FP register) instead of two 16-bit loads joined in integer registers.
+// LO_TRANS_PACK=2: such a word is also read again next to its WMMA, like a plain word. Measured 2026-12-07 on the cuBLASLt 12.1
+// s16816gemm_f16_64x64_32x6_nn kernel, 128x128x320, 256 KB LMEM: off 114,595 cycles, 1: 105,011, 2: 124,791 (the re-read repeats two row
+// shuffles per word, four times the row lookups of a plain word), so 2 is kept only as a record. Off: the behaviour before 2026-12-07.
+static int loTransPackMode() { static int m = envInt("LO_TRANS_PACK", 0); return m; }
+static bool loTransPack() { return loTransPackMode() != 0; }
+static const char *const kPackLhAsm = ".insn r 0x0b, 2, 4, $0, $1, $2";
+static bool isPackLh(const Instruction *I) {
+  auto *C = dyn_cast<CallInst>(I); if (!C) return false;
+  auto *IA = dyn_cast<InlineAsm>(C->getCalledOperand()); return IA && IA->getAsmString() == kPackLhAsm;
+}
+// f32 bits = MEM16[p] | MEM16[p + (r1 - r0)] << 16. pinned: the re-read next to a WMMA, which must stay there (like the volatile loads of the plain
+// words). Not pinned: the read at the ldmatrix position, removable when every user reads the word again. "~{memory}" keeps the code generator from
+// moving either across a store.
+static Value *packLh(IRBuilder<> &Q, Value *p, Value *r0, Value *r1, bool pinned) {
+  LLVMContext &C = Q.getContext(); Type *I64 = Type::getInt64Ty(C), *F32t = Type::getFloatTy(C);
+  Value *st = Q.CreateSExt(Q.CreateSub(r1, r0), I64);
+  FunctionType *FT = FunctionType::get(F32t, {p->getType(), I64}, false);
+  CallInst *CI = Q.CreateCall(FT, InlineAsm::get(FT, kPackLhAsm, "=f,r,r,~{memory}", pinned), {p, st});
+  CI->setDoesNotThrow();
+  if (!pinned) { CI->setOnlyReadsMemory(); CI->addFnAttr(Attribute::WillReturn); }
+  return CI;
+}
 static bool loLaneMode = false;   // lo-mma<lane-eval>: an ldmatrix row address is a function of tid.x, not of what another lane loaded (stock Triton)
 struct Lanes {
   Module *M; Type *I32; FunctionCallee LaneFn, Shfl; Value *tid = nullptr;
@@ -134,7 +161,7 @@ static bool parseLdsm(CallInst *CI, Ldsm &L) {
 
 // is V (through bitcasts) used only as a B operand of an mma the pass will lower?
 static bool isMma(CallInst *C) { Function *F = C->getCalledFunction(); if (!F) return false; StringRef n = F->getName();
-  return (loLaneMode && n == "llvm.nvvm.mma.m16n8k16.row.col.bf16") || n == "llvm.nvvm.mma.m16n8k16.row.col.f32.f32" || n == "llvm.nvvm.mma.m16n8k16.row.col.f16.f16" || n == "llvm.nvvm.mma.m16n8k8.row.col.f32.f32" || n == "llvm.nvvm.mma.m16n8k8.row.col.f16.f16"; }
+  return ((loLaneMode || loBf16()) && n == "llvm.nvvm.mma.m16n8k16.row.col.bf16") || n == "llvm.nvvm.mma.m16n8k16.row.col.f32.f32" || n == "llvm.nvvm.mma.m16n8k16.row.col.f16.f16" || n == "llvm.nvvm.mma.m16n8k8.row.col.f32.f32" || n == "llvm.nvvm.mma.m16n8k8.row.col.f16.f16"; }
 // k-blocks of 8 in one mma: m16n8k16 = 2 (args a0..a3, b0, b1, c...), m16n8k8 = 1 (args a0, a1, b0, c...)
 static int mmaKb(CallInst *C) { return C->getCalledFunction()->getName().contains("m16n8k16") ? 2 : 1; }
 // An ldmatrix row offset: E = window mask of (L + C). The mask (shared window < 16 MB; row addresses are 16-byte aligned for
@@ -322,6 +349,14 @@ static void lowerLdsm(Function &F, Lanes &LN, std::set<Value *> &bPermuted) {
       if (Co + Cx) p = Q.CreateGEP(I8, p, {ConstantInt::get(I64, Co + Cx)});
       return Q.CreateAlignedLoad(T, p, Align(al));
     };
+    auto rowPtr = [&](Value *row, Value *lanePart) -> Value * {   // the address rowLoad reads (LO_TRANS_PACK)
+      auto &PB = LN.get(Q.GetInsertBlock()); auto key = std::make_pair(row, lanePart);
+      Value *p = nullptr; auto it = PB.rowp.find(key);
+      if (it != PB.rowp.end() && it->second->comesBefore(&*Q.GetInsertPoint())) p = it->second;
+      else { auto *gp = cast<Instruction>(Q.CreateGEP(I8, G, {Q.CreateSExt(Q.CreateAdd(row, lanePart), I64)})); PB.rowp[key] = gp; p = gp; }
+      if (Co) p = Q.CreateGEP(I8, p, {ConstantInt::get(I64, Co)});
+      return p;
+    };
     SmallVector<Value *, 4> res;
     auto kit = kperm.find(L.CI);
     for (int j = 0; j < L.num; ++j) {
@@ -334,8 +369,11 @@ static void lowerLdsm(Function &F, Lanes &LN, std::set<Value *> &bPermuted) {
       } else if (kp) {
         Value *r0 = LN.row(Q, Lf, LN.kIdx(L.CI->getParent(), m0, m1, 2, 2 * kq)), *r1 = LN.row(Q, Lf, LN.kIdx(L.CI->getParent(), m0, m1, 2, 2 * kq + 1));
         Value *col = perm ? P.colp : P.col;
+        if (loTransPack()) d = Q.CreateBitCast(packLh(Q, rowPtr(r0, col), r0, r1, false), I32);
+        else {
         Value *lo = rowLoad(I16, r0, col, 2), *hi = rowLoad(I16, r1, col, 2);
         d = Q.CreateOr(Q.CreateZExt(lo, I32), Q.CreateShl(Q.CreateZExt(hi, I32), 16));
+        }
       } else if (!L.trans) {
         Value *rowLane = LN.srcIdx(L.CI->getParent(), perm ? 1 : 0, j);
         Value *row = LN.row(Q, Lf, rowLane);
@@ -344,8 +382,11 @@ static void lowerLdsm(Function &F, Lanes &LN, std::set<Value *> &bPermuted) {
         Value *s0 = LN.srcIdx(L.CI->getParent(), 2, j), *s1 = LN.srcIdx(L.CI->getParent(), 3, j);
         Value *col = perm ? P.colp : P.col;
         Value *r0 = LN.row(Q, Lf, s0), *r1 = LN.row(Q, Lf, s1);
+        if (loTransPack()) d = Q.CreateBitCast(packLh(Q, rowPtr(r0, col), r0, r1, false), I32);
+        else {
         Value *lo = rowLoad(I16, r0, col, 2), *hi = rowLoad(I16, r1, col, 2);
         d = Q.CreateOr(Q.CreateZExt(lo, I32), Q.CreateShl(Q.CreateZExt(hi, I32), 16));
+        }
       }
       res.push_back(d);
       { FragInfo fi{G, Lf, Co, L.trans, perm, j, cast<Instruction>(peel(d))}; if (kp) { fi.m0 = m0; fi.m1 = m1; fi.q = kq; } fragOf[peel(d)] = fi; }
@@ -493,7 +534,7 @@ struct Lower {
     Type *RT = StructType::get(Ctx, SmallVector<Type *, 8>(8, F32));
     W = M->getOrInsertFunction("__lo_wmma", FunctionType::get(RT, pa, false));   // pseudo op, expanded by expandWmma
     if (auto *Fn = dyn_cast<Function>(W.getCallee())) { Fn->addFnAttr(Attribute::Convergent); Fn->setDoesNotAccessMemory(); Fn->setDoesNotThrow(); }
-    if (loLaneMode) { Wb = M->getOrInsertFunction("__lo_wmma_bf16", FunctionType::get(RT, pa, false)); if (auto *Fn = dyn_cast<Function>(Wb.getCallee())) { Fn->addFnAttr(Attribute::Convergent); Fn->setDoesNotAccessMemory(); Fn->setDoesNotThrow(); } }
+    if (loLaneMode || (loBf16() && M->getFunction("llvm.nvvm.mma.m16n8k16.row.col.bf16"))) { Wb = M->getOrInsertFunction("__lo_wmma_bf16", FunctionType::get(RT, pa, false)); if (auto *Fn = dyn_cast<Function>(Wb.getCallee())) { Fn->addFnAttr(Attribute::Convergent); Fn->setDoesNotAccessMemory(); Fn->setDoesNotThrow(); } }
   }
   // load the word again here when the epoch check allowed it (placeFrag): the fragment does not stay live between its ldmatrix and the WMMA.
   // volatile: otherwise GVN merges the loads and the live range is back
@@ -514,14 +555,20 @@ struct Lower {
       Value *p = Q.CreateGEP(I8, f.G, {Q.CreateSExt(Q.CreateAdd(row, lanePart), I64)});
       if (f.C + Cx) p = Q.CreateGEP(I8, p, {ConstantInt::get(I64, f.C + Cx)});
       auto *L = Q.CreateAlignedLoad(T, p, Align(al)); L->setVolatile(true); return L; };
+    auto rowPtr = [&](Value *row, Value *lanePart) -> Value * {   // LO_TRANS_PACK
+      Value *p = Q.CreateGEP(I8, f.G, {Q.CreateSExt(Q.CreateAdd(row, lanePart), I64)});
+      if (f.C) p = Q.CreateGEP(I8, p, {ConstantInt::get(I64, f.C)});
+      return p; };
     if (f.m0 >= 0 && !f.trans) return rowLoad(F32, LN.row(Q, f.L, LN.kIdx(B, f.m0, f.m1, f.perm ? 1 : 0, 0)), P.t8, 4, 4 * f.q);
     if (f.m0 >= 0) {
       Value *r0 = LN.row(Q, f.L, LN.kIdx(B, f.m0, f.m1, 2, 2 * f.q)), *r1 = LN.row(Q, f.L, LN.kIdx(B, f.m0, f.m1, 2, 2 * f.q + 1)); Value *col = f.perm ? P.colp : P.col;
+      if (loTransPack()) return packLh(Q, rowPtr(r0, col), r0, r1, true);
       Value *lo = rowLoad(I16, r0, col, 2), *hi = rowLoad(I16, r1, col, 2);
       return Q.CreateOr(Q.CreateZExt(lo, I32), Q.CreateShl(Q.CreateZExt(hi, I32), 16));
     }
     if (!f.trans) return rowLoad(F32, LN.row(Q, f.L, LN.srcIdx(B, f.perm ? 1 : 0, f.j)), P.t4, 4);
     Value *r0 = LN.row(Q, f.L, LN.srcIdx(B, 2, f.j)), *r1 = LN.row(Q, f.L, LN.srcIdx(B, 3, f.j)); Value *col = f.perm ? P.colp : P.col;
+    if (loTransPack()) return packLh(Q, rowPtr(r0, col), r0, r1, true);
     Value *lo = rowLoad(I16, r0, col, 2), *hi = rowLoad(I16, r1, col, 2);
     return Q.CreateOr(Q.CreateZExt(lo, I32), Q.CreateShl(Q.CreateZExt(hi, I32), 16));
   }
@@ -686,7 +733,7 @@ static bool endsEpoch(Instruction *I) {
   if (auto *S = dyn_cast<StoreInst>(I)) { Value *U = getUnderlyingObject(S->getPointerOperand()); return !isa<AllocaInst>(U) && S->getPointerAddressSpace() != 1; }
   if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I) || isa<FenceInst>(I)) return true;
   auto *C = dyn_cast<CallInst>(I); if (!C) return false;
-  if (auto *IA = dyn_cast<InlineAsm>(C->getCalledOperand())) { StringRef a = IA->getAsmString(); return !(a.starts_with("cp.async.c") || a.starts_with("cp.async.w") || a.starts_with("ldmatrix.sync") || a.starts_with("activemask")); }
+  if (auto *IA = dyn_cast<InlineAsm>(C->getCalledOperand())) { StringRef a = IA->getAsmString(); return !(a.starts_with("cp.async.c") || a.starts_with("cp.async.w") || a.starts_with("ldmatrix.sync") || a.starts_with("activemask") || a == kPackLhAsm); }
   Function *F = C->getCalledFunction(); if (!F) return true;
   StringRef n = F->getName();
   if (n.starts_with("llvm.nvvm.mma.") || n == "__lo_wmma" || n == "__lo_wmma_bf16" || n.starts_with("llvm.nvvm.shfl.sync") || n.starts_with("llvm.nvvm.read.ptx.sreg") || n.starts_with("llvm.nvvm.bar.warp.sync") || n.starts_with("llvm.nvvm.ex2") ||
@@ -750,7 +797,7 @@ static void lowerMma(Function &F, Lanes &LN, std::set<Value *> &bPerm) {
   unsigned total = ops.size(), groups = 0;
   if (!total) return;
   std::map<int, unsigned> shapes;
-  for (auto &o : ops) if (CallInst *X = chainPred(*o)) if (byCall.count(X) && regionOK(X->getParent(), o->CI->getParent(), DT, PDT, LI)) { Op *p = byCall[X]; if (!p->next && p->kb == o->kb && p->f16 == o->f16) { o->prev = p; p->next = o.get(); } }
+  for (auto &o : ops) if (CallInst *X = chainPred(*o)) if (byCall.count(X) && regionOK(X->getParent(), o->CI->getParent(), DT, PDT, LI)) { Op *p = byCall[X]; if (!p->next && p->kb == o->kb && p->f16 == o->f16 && p->bf16 == o->bf16) { o->prev = p; p->next = o.get(); } }
   // k-groups along chains: up to 4 k-blocks of 8 (f16 accumulators keep their per-step rounding unless the option asks otherwise)
   std::vector<Group> kg;
   for (auto &o : ops) {
@@ -764,7 +811,7 @@ static void lowerMma(Function &F, Lanes &LN, std::set<Value *> &bPerm) {
   std::vector<Group> gs; std::vector<char> taken(kg.size(), 0);
   auto sameA = [](Group &a, Group &b) {
     if (a.L != b.L) return false;
-    for (int s = 0; s < a.L; ++s) { if (a.st[0][s]->kb != b.st[0][s]->kb) return false; for (int i = 0; i < 2 * a.st[0][s]->kb; ++i) if (a.st[0][s]->A[i] != b.st[0][s]->A[i]) return false; }
+    for (int s = 0; s < a.L; ++s) { if (a.st[0][s]->kb != b.st[0][s]->kb || a.st[0][s]->bf16 != b.st[0][s]->bf16) return false; for (int i = 0; i < 2 * a.st[0][s]->kb; ++i) if (a.st[0][s]->A[i] != b.st[0][s]->A[i]) return false; }
     return true;
   };
   for (size_t i = 0; i < kg.size(); ++i) {
@@ -823,7 +870,7 @@ static void lowerMma(Function &F, Lanes &LN, std::set<Value *> &bPerm) {
       std::vector<Value *> v; bool all = true; std::set<Value *> seen;
       static const bool fragTrans = envOn("LO_FRAG_TRANS", false);   // a .trans word is two 16-bit loads: it stays where it is
       args(g, [&](Value *x) { if (!seen.insert(x).second) return; auto it = fragOf.find(x); if (it == fragOf.end()) return;
-        if (!DT.dominates(it->second.at, S) || !epochClear(it->second.at, S)) all = false; if (fragTrans || !it->second.trans) v.push_back(x); });
+        if (!DT.dominates(it->second.at, S) || !epochClear(it->second.at, S)) all = false; if (fragTrans || loTransPackMode() == 2 || !it->second.trans) v.push_back(x); });
       if (!all || v.empty()) continue;
       at[g.st[0][0]] = S; ws[g.st[0][0]] = v;
     }
@@ -1331,7 +1378,7 @@ struct LoMma : PassInfoMixin<LoMma> {
       if (envOn("LO_LDSM", true)) lowerLdsm(*F, LN, bp);
       if (envOn("LO_MMA", true)) lowerMma(*F, LN, bp);
       for (bool again = true; again;) { again = false;
-        for (auto &BB : *F) for (Instruction &I : make_early_inc_range(llvm::reverse(BB))) if (isInstructionTriviallyDead(&I)) { I.eraseFromParent(); again = true; } }
+        for (auto &BB : *F) for (Instruction &I : make_early_inc_range(llvm::reverse(BB))) if (isInstructionTriviallyDead(&I) || (I.use_empty() && isPackLh(&I) && !cast<InlineAsm>(cast<CallInst>(I).getCalledOperand())->hasSideEffects())) { I.eraseFromParent(); again = true; } }
       if (hoist && envOn("LO_HOIST", true)) hoistReductions(*F);
       if (sched && envOn("LO_SCHED", true)) for (BasicBlock &BB : *F) loScheduleBlock(BB, false);
       p3PromoteHalf(*F);   // p3: half arithmetic -> float + fptrunc (lonext.cpp), before lo-f16 sees the fptruncs

@@ -27,6 +27,17 @@ void shrink_lifter_local_mem(llvm::Module *M);
 // at constant offsets read the parameters instead, the buffer goes when no load of it is left (C plan, 2026-10-29)
 void forward_param_buffer_copies(llvm::Module *M);
 
+// CUPBOP_LIFT_SCALARIZE (default 0): the vector loads -O3 leaves in a lifted module (LDG.128 lifted as load <4 x i32>,
+// read in 16-bit halves) -> scalar loads (LLVM's scalarizer). lift_scalarize_wanted: the switch is on and the module is
+// lifted; ask it before forward_param_buffer_copies, run scalarize_lifted_vectors after performance_optimization.
+bool lift_scalarize_wanted(llvm::Module *M);
+void scalarize_lifted_vectors(llvm::Module *M);
+// CUPBOP_LIFT_FRAME (default 0): late rewrites that shrink the stack frame of a lifted GEMM kernel (recompute epilogue-only
+// values behind the K loop, pack accumulator halves before their phi, own block for the loop-skip edge). lift_frame_wanted:
+// the switch is on and the module is lifted; ask it before forward_param_buffer_copies, run shrink_lifted_frame last.
+bool lift_frame_wanted(llvm::Module *M);
+void shrink_lifted_frame(llvm::Module *M);
+
 // llvm.nvvm.redux.sync.* -> shuffle-based runtime helper
 void lower_redux_sync(llvm::Module *M);
 

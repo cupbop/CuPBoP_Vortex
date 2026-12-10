@@ -1,5 +1,6 @@
 // Lowerings for CuLifter-lifted library kernels (cuBLAS / cuDNN / CUTLASS NVVM IR). 2026-10-29.
 #include "lifted_ir.h"
+#include "lift_opt.h"
 #include "tool.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -15,6 +16,9 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Dominators.h"
 #include <algorithm>
 #include <cstdio>
 #include <functional>
@@ -620,6 +624,12 @@ void lower_lanemask(Module *M) {
 // shrink-wrapped prologue and get slower (ctx_c README), so the 1:1 and flat schedules keep the 11770fc code.
 // CUPBOP_PARAM_FORWARD=all (or 1): every schedule; CUPBOP_PARAM_FORWARD=0 or CUPBOP_UNIFORM_NOREPL=0: off.
 // CUPBOP_PARAM_FORWARD_WHY=1: decisions.
+// 2026-12-04: a parameter block whose size is a multiple of 64 bytes is typed [k x <8 x i64>] by CuLifter (cuBLASLt CUTLASS relu kernels: 448 B, k = 7; int8out: 384 B,
+// k = 6). The lift optimisation's instcombine (-instcombine-maxarray-size=16) unpacks the one store of such an argument into k stores of `extractvalue` pieces, which
+// were refused as "stored value is not a parameter": the buffer stayed, SROA made 64-byte vectors of it and the relu kernel's frame was 10,688 B per thread, on a
+// software stack (2,304 B once forwarded). The pieces of one load of the slots are now joined into the one source that the aggregate store gives, when they are the whole
+// block: element i at i x 64 bytes from the first, each once. Anything else is refused as before. In a lifted module (is_lifted_module) every parameter buffer that stays
+// is reported with the reason, without CUPBOP_PARAM_FORWARD_WHY; other modules print what they printed.
 // smallest value V can take, unsigned, as far as flags, masks and constants prove it (0 = nothing proved)
 static uint64_t param_min(Value *V, unsigned d = 0) {
   if (auto *C = dyn_cast<ConstantInt>(V)) return C->getZExtValue();
@@ -658,6 +668,7 @@ void forward_param_buffer_copies(Module *M) {
     if (!sf || std::atoi(sf) != 1) return;
   }
   const bool why = std::getenv("CUPBOP_PARAM_FORWARD_WHY") != nullptr;
+  const bool lifted = is_lifted_module(M);   // asked before any buffer goes: param_local is one of the marks of a lifted module
   const DataLayout &DL = M->getDataLayout();
   LLVMContext &C = M->getContext();
   unsigned n_fwd = 0, n_kept = 0, n_removed = 0, n_partial = 0, n_skipped = 0;
@@ -672,7 +683,9 @@ void forward_param_buffer_copies(Module *M) {
           allocas.push_back(A);   // byte buffers only: not clang -O0's per-argument spill slots of CUDA-source kernels
     for (AllocaInst *AI : allocas) {
       struct Src { int64_t off, size; StoreInst *S; Argument *slots; Value *scalar; };
+      struct Piece { int64_t off; StoreInst *S; ExtractValueInst *EV; };   // one element of an unpacked [k x T] slots parameter
       std::vector<Src> srcs;
+      std::vector<Piece> pieces;
       std::vector<std::pair<LoadInst *, int64_t>> loads;
       std::vector<Instruction *> markers;
       std::vector<GetElementPtrInst *> dyn;   // CUPBOP_PARAM_DYN: GEPs with a run-time index into the buffer, all their users plain loads
@@ -715,13 +728,41 @@ void forward_param_buffer_copies(Module *M) {
               if (!A || !LS->isSimple() || LS->getParent() != &Entry ||
                   !F.getAttributes().hasParamAttr(A->getArgNo(), "cupbop-arg-slots")) { bad = "stored value is not a parameter"; break; }
               s.slots = A;
+            } else if (auto *EV = dyn_cast<ExtractValueInst>(X)) {
+              // one element of a slots parameter that is an array (the unpacked store of [k x <8 x i64>]): collected, joined into one source below
+              auto *LS = dyn_cast<LoadInst>(EV->getAggregateOperand());
+              auto *A = LS ? dyn_cast<Argument>(LS->getPointerOperand()) : nullptr;
+              if (!A || !LS->isSimple() || LS->getParent() != &Entry || !LS->getType()->isArrayTy() || EV->getNumIndices() != 1 ||
+                  !F.getAttributes().hasParamAttr(A->getArgNo(), "cupbop-arg-slots")) { bad = "stored value is not a parameter"; break; }
+              pieces.push_back({base, S, EV});
             } else { bad = "stored value is not a parameter"; break; }
-            srcs.push_back(s);
+            if (s.slots || s.scalar) srcs.push_back(s);
           } else if (auto *II = dyn_cast<IntrinsicInst>(U)) {
             if (!II->isLifetimeStartOrEnd()) { bad = "intrinsic use"; break; }
             markers.push_back(II);
           } else { bad = "other use"; break; }
           if (base < 0) { bad = "negative offset"; break; }
+        }
+      }
+      // The unpacked block: k pieces of one load of the slots, element i stored at i x (element size) from element 0, each once and without padding, are the bytes the
+      // aggregate store wrote. One source then, exactly that store's, so that everything below (the run-time index too, which needs one source) is unchanged. Its S is
+      // the last of the k stores: a load of the entry block reads the slots only when every piece was stored before it.
+      if (bad.empty() && !pieces.empty()) {
+        std::sort(pieces.begin(), pieces.end(), [](const Piece &a, const Piece &b) { return a.off < b.off; });
+        for (size_t i = 0; i < pieces.size();) {
+          auto *LS = cast<LoadInst>(pieces[i].EV->getAggregateOperand());
+          auto *AT = cast<ArrayType>(LS->getType());
+          const uint64_t n = AT->getNumElements(), es = DL.getTypeAllocSize(AT->getElementType());
+          bool ok = es > 0 && DL.getTypeStoreSize(AT->getElementType()) == es && i + n <= pieces.size();
+          StoreInst *last = pieces[i].S;
+          for (uint64_t k = 0; ok && k < n; ++k) {
+            const Piece &p = pieces[i + k];
+            ok = p.EV->getAggregateOperand() == LS && p.EV->getIndices()[0] == k && p.off == pieces[i].off + (int64_t)(k * es);
+            if (ok && last->comesBefore(p.S)) last = p.S;
+          }
+          if (!ok) { bad = "parameter stored in pieces that are not the whole block"; break; }
+          srcs.push_back({pieces[i].off, (int64_t)(n * es), last, cast<Argument>(LS->getPointerOperand()), nullptr});
+          i += n;
         }
       }
       if (bad.empty() && srcs.empty()) bad = "no parameter stored";
@@ -739,9 +780,11 @@ void forward_param_buffer_copies(Module *M) {
           if (srcs[i].off < srcs[i - 1].off + srcs[i - 1].size) { bad = "overlapping stores"; break; }
       }
       if (!bad.empty()) {
-        if (!srcs.empty() || why) {   // report buffers that looked like parameter copies
+        // a lifted module's parameter buffer that stays is a copy in every thread's frame (as vectors: most of the relu frame): always said, with the reason
+        const bool say = why || (lifted && (!srcs.empty() || !pieces.empty() || AI->getName() == "param_local"));
+        if (!srcs.empty() || say) {   // report buffers that looked like parameter copies
           n_skipped++;
-          if (why) fprintf(stderr, "[param-fwd] %s: %s kept (%s)\n", F.getName().str().c_str(), AI->getName().str().c_str(), bad.c_str());
+          if (say) fprintf(stderr, "[param-fwd] %s: %s kept (%s)\n", F.getName().str().c_str(), AI->getName().str().c_str(), bad.c_str());
         }
         continue;
       }
@@ -843,9 +886,20 @@ void forward_param_buffer_copies(Module *M) {
         continue;
       }
       // no load left: drop the copies, the address arithmetic and the alloca
+      for (const Piece &p : pieces) {   // an unpacked block: the other k - 1 stores and their pieces (the last store is the source's S)
+        bool is_src = false;
+        for (const Src &x : srcs) is_src |= x.S == p.S;
+        if (is_src) continue;
+        p.S->eraseFromParent();
+        if (p.EV->use_empty()) p.EV->eraseFromParent();
+      }
       for (const Src &x : srcs) {
         Value *X = x.S->getValueOperand();
         x.S->eraseFromParent();
+        if (auto *EV = dyn_cast<ExtractValueInst>(X)) {   // an unpacked block: the last piece, then the load of the slots
+          X = EV->getAggregateOperand();
+          if (EV->use_empty()) EV->eraseFromParent();
+        }
         if (auto *LS = dyn_cast<LoadInst>(X))
           if (LS->use_empty()) LS->eraseFromParent();
       }
@@ -867,4 +921,268 @@ void forward_param_buffer_copies(Module *M) {
   if (n_fwd || n_skipped || n_partial)
     fprintf(stderr, "[CuPBoP] parameter buffers: %u removed, %u partly forwarded, %u kept; %u loads read the parameters "
                     "directly, %u read a buffer\n", n_removed, n_partial, n_skipped, n_fwd, n_kept);
+}
+
+// CUPBOP_LIFT_SCALARIZE=1 (default 0, 2026-12-04): the vector loads that the translator's -O3 leaves in a lifted module -> scalar loads. CuLifter lifts LDG.128 as
+// `load <4 x i32>` + extractelement. Where only the 32-bit lanes are read, -O3 makes scalar loads of it by itself (the fp32-output kernels end without any vector). Where
+// instcombine reads the 16-bit halves through `bitcast <4 x i32> ... to <8 x i16>` the vector stays: the fp16-output epilogues of the cuBLASLt CUTLASS kernels, 2 such
+// loads in gelu 64x64 and 4 in relu 64x64. With +xvortex the back end selects one LW per 32-bit lane anyway, but keeps the value in a register group (gprg4 / gprg8):
+// 64-byte spill slots, 64-byte-aligned temporaries and a frame realigned to 64. LLVM's scalarizer<load-store> makes every lane a scalar load at its offset, with the
+// alignment the offset allows; a 16-bit half is then an extractelement of `bitcast i32 to <2 x i16>`, which the -O3 of the kernel build folds to a shift.
+// Run after performance_optimization (next to scalarize_i1_vector_bitcasts) and with no other pass, so that a module in which -O3 left no vector comes out byte for byte
+// as without the switch (plain fp16, bf16), and a load that -O3 narrows better (LDG.64, `load <2 x i32>` -> one i64 load) is not split first. The pass takes every vector
+// instruction of the module, also the wide ones SROA makes of a parameter buffer that was kept: not measured there.
+// Lifted modules only: lift_scalarize_wanted has to be asked before forward_param_buffer_copies, which removes param_local, one of the marks of a lifted module.
+bool lift_scalarize_wanted(Module *M) {
+  const char *e = std::getenv("CUPBOP_LIFT_SCALARIZE");
+  return e && std::atoi(e) != 0 && is_lifted_module(M);
+}
+
+void scalarize_lifted_vectors(Module *M) {
+  auto vector_loads = [&] {
+    unsigned n = 0;
+    for (Function &F : *M)
+      for (BasicBlock &BB : F)
+        for (Instruction &I : BB) n += isa<LoadInst>(I) && I.getType()->isVectorTy();
+    return n;
+  };
+  const unsigned before = vector_loads();
+  PassBuilder PB;
+  LoopAnalysisManager LAM; FunctionAnalysisManager FAM; CGSCCAnalysisManager CGAM; ModuleAnalysisManager MAM;
+  PB.registerModuleAnalyses(MAM); PB.registerCGSCCAnalyses(CGAM); PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM); PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  ModulePassManager MPM;
+  if (Error E = PB.parsePassPipeline(MPM, "function(scalarizer<load-store>)")) report_fatal_error(Twine("CUPBOP_LIFT_SCALARIZE: ") + toString(std::move(E)));
+  MPM.run(*M, MAM);
+  fprintf(stderr, "[CuPBoP] lifted vector loads scalarized (CUPBOP_LIFT_SCALARIZE): %u of %u\n", before - vector_loads(), before);
+}
+
+// CUPBOP_LIFT_FRAME (default 0, 2026-12-07): three late rewrites that shrink the stack frame of a lifted GEMM kernel, so that the per-thread stacks
+// fit in local memory (CUPBOP_STACK_IN_LMEM) on a smaller machine. Value 1 = all three; a set of the letters R, P, E selects some of them.
+// Why: a CUTLASS kernel keeps 32 accumulators per thread plus the addresses of a multi-stage copy pipeline; on Vortex (32 + 32 registers per thread) the
+// frame is register spills. For the cuBLASLt 12.1 fp16 tile-64x64 kernel the peak is not in the K loop but in the block before it: 32 slots hold the constant 0
+// that feeds the accumulator phis of the block after the loop on the edge that skips the loop, next to that block's own temporaries and to values that are
+// needed only after the loop. The rewrites, in the order they are applied (K loop = the outermost loops that hold a TCU op; J = the first block behind the loop
+// with two predecessors, X on the path out of the loop and Z on the path that skips it):
+//   R  values defined before the loop and used only in blocks dominated by J, whose expression ends in loads from the kernel's parameter slots (read-only for
+//      the whole launch), CSR reads without side effect (per-thread constants) and constants, are computed again at the top of J and the uses below J take the
+//      copies. The copies are made opaque (volatile load, CSR read marked sideeffect), otherwise the -O3 of the kernel build merges them back.
+//   P  two i64 phis of J that are 0 on the Z edge and are only ever OR-ed with each other below (the two halves of a packed accumulator word) become one phi:
+//      the OR moves to the end of X.
+//   E  the edge Z -> J gets its own block, held by an empty inline asm marked sideeffect, so that the constants of that edge are materialised there and not in Z.
+// Measured on the prototype (text rewrites of the translator's output, 2026-12-04): frame 816 -> 496 bytes, bit-exact, 128x128x320 in 82,883 cycles with the
+// stacks in 128 KB of local memory (84,395 with the 816-byte frame on 256 KB). Run last: every other pass has seen the module, and nothing after it re-optimises.
+// Lifted modules only; like lift_scalarize_wanted, lift_frame_wanted has to be asked before forward_param_buffer_copies removes param_local.
+bool lift_frame_wanted(Module *M) {
+  const char *e = std::getenv("CUPBOP_LIFT_FRAME");
+  return e && *e && std::strcmp(e, "0") != 0 && is_lifted_module(M);
+}
+
+static bool lift_frame_tensor_op(const Instruction &I) {
+  auto *C = dyn_cast<CallInst>(&I);
+  if (!C) return false;
+  if (auto *IA = dyn_cast<InlineAsm>(C->getCalledOperand()))
+    return StringRef(IA->getAsmString()).contains(".insn r") && StringRef(IA->getConstraintString()).contains("={f0}");
+  if (const Function *F = C->getCalledFunction()) return F->getName().contains("__vx_wmma_mma") || F->getName().starts_with("lo.wmma");
+  return false;
+}
+
+static const InlineAsm *lift_frame_pure_csr_read(const Instruction &I) {
+  auto *C = dyn_cast<CallInst>(&I);
+  if (!C) return nullptr;
+  auto *IA = dyn_cast<InlineAsm>(C->getCalledOperand());
+  return IA && !IA->hasSideEffects() && StringRef(IA->getAsmString()).starts_with("csrr") ? IA : nullptr;
+}
+
+void shrink_lifted_frame(Module *M) {
+  std::string sel = std::getenv("CUPBOP_LIFT_FRAME") ? std::getenv("CUPBOP_LIFT_FRAME") : "";
+  if (sel == "1") sel = "RPE";
+  const bool doR = sel.find('R') != std::string::npos, doP = sel.find('P') != std::string::npos, doE = sel.find('E') != std::string::npos;
+  LLVMContext &Ctx = M->getContext();
+  for (Function &F : *M) {
+    if (F.isDeclaration()) continue;
+    SmallPtrSet<BasicBlock *, 8> tensor;
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB)
+        if (lift_frame_tensor_op(I)) { tensor.insert(&BB); break; }
+    if (tensor.empty()) continue;
+    auto skip = [&](const char *why) { fprintf(stderr, "[CuPBoP] lifted frame (CUPBOP_LIFT_FRAME=%s): %s: left as it is (%s)\n", sel.c_str(), F.getName().str().c_str(), why); };
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    SmallPtrSet<BasicBlock *, 32> loop;
+    for (BasicBlock *W : tensor)
+      if (Loop *L = LI.getLoopFor(W)) {
+        while (L->getParentLoop()) L = L->getParentLoop();
+        for (BasicBlock *B : L->blocks()) loop.insert(B);
+      }
+    if (loop.empty()) { skip("no TCU op inside a loop"); continue; }
+    // J: from the first loop exit in layout order, forward to the first block with two predecessors
+    BasicBlock *J = nullptr;
+    for (BasicBlock &B : F) {
+      if (loop.count(&B)) continue;
+      if (any_of(predecessors(&B), [&](BasicBlock *P) { return loop.count(P) != 0; })) { J = &B; break; }
+    }
+    while (J && pred_size(J) < 2 && succ_size(J)) J = *succ_begin(J);
+    if (!J || pred_size(J) != 2) { skip("no block with two predecessors behind the K loop"); continue; }
+    SmallPtrSet<BasicBlock *, 32> fromLoop(loop.begin(), loop.end());
+    {
+      SmallVector<BasicBlock *, 64> work(loop.begin(), loop.end());
+      while (!work.empty()) {
+        BasicBlock *B = work.pop_back_val();
+        for (BasicBlock *S : successors(B)) if (fromLoop.insert(S).second) work.push_back(S);
+      }
+    }
+    BasicBlock *X = nullptr, *Z = nullptr;
+    for (BasicBlock *P : predecessors(J)) (fromLoop.count(P) ? X : Z) = P;
+    if (!X || !Z || X == Z) { skip("the block behind the K loop has no edge that skips the loop"); continue; }
+    SmallPtrSet<BasicBlock *, 32> D;   // blocks dominated by J, fixed before anything changes
+    for (BasicBlock &B : F) if (DT.dominates(J, &B)) D.insert(&B);
+
+    unsigned nValues = 0, nCloned = 0, nLoads = 0, nCsr = 0, nKept = 0, nPairs = 0;
+    if (doR) {
+      DenseMap<const Value *, bool> memo;
+      std::function<bool(Value *)> pure, slotsPtr;
+      slotsPtr = [&](Value *P) -> bool {
+        if (auto *A = dyn_cast<Argument>(P)) return F.getAttributes().hasParamAttr(A->getArgNo(), "cupbop-arg-slots");
+        if (auto *G = dyn_cast<GetElementPtrInst>(P)) return slotsPtr(G->getPointerOperand()) && all_of(G->indices(), [&](Use &U) { return pure(U.get()); });
+        return false;
+      };
+      pure = [&](Value *V) -> bool {
+        if (isa<Constant>(V) || isa<Argument>(V)) return true;
+        auto *I = dyn_cast<Instruction>(V);
+        if (!I) return false;
+        auto it = memo.find(V);
+        if (it != memo.end()) return it->second;
+        memo[V] = false;   // a value that reaches itself (through a phi) is not recomputed
+        bool r;
+        if (isa<PHINode>(I) || I->isTerminator() || isa<StoreInst>(I) || isa<AllocaInst>(I) || isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I)) r = false;
+        else if (auto *L = dyn_cast<LoadInst>(I)) r = !L->isVolatile() && !L->isAtomic() && slotsPtr(L->getPointerOperand());
+        else if (auto *C = dyn_cast<CallBase>(I)) {
+          r = false;
+          if (lift_frame_pure_csr_read(*I)) r = all_of(C->args(), [&](Use &U) { return pure(U.get()); });
+          else if (auto *II = dyn_cast<IntrinsicInst>(I))
+            switch (II->getIntrinsicID()) {
+            case Intrinsic::umin: case Intrinsic::umax: case Intrinsic::smin: case Intrinsic::smax: case Intrinsic::abs: case Intrinsic::fshl:
+            case Intrinsic::fshr: case Intrinsic::ctpop: case Intrinsic::bswap: case Intrinsic::cttz: case Intrinsic::ctlz:
+              r = all_of(II->args(), [&](Use &U) { return pure(U.get()); });
+              break;
+            default: break;
+            }
+        } else r = all_of(I->operands(), [&](Use &U) { return isa<BasicBlock>(U.get()) || pure(U.get()); });
+        return memo[V] = r;
+      };
+      auto before = [&](Instruction *I) { return I && !D.count(I->getParent()) && !loop.count(I->getParent()); };   // defined before the loop
+      SmallVector<Instruction *, 64> need;
+      SmallPtrSet<Instruction *, 32> seen;
+      for (BasicBlock &B : F) {
+        if (!D.count(&B)) continue;
+        for (Instruction &I : B) {
+          if (&B == J && isa<PHINode>(I)) continue;   // the phis of J take their values on the edges, not below J
+          for (Use &U : I.operands()) {
+            auto *O = dyn_cast<Instruction>(U.get());
+            if (!before(O)) continue;
+            if (auto *PN = dyn_cast<PHINode>(&I); PN && !D.count(PN->getIncomingBlock(U))) continue;
+            if (seen.insert(O).second) need.push_back(O);
+          }
+        }
+      }
+      DenseMap<Instruction *, Instruction *> copy;
+      BasicBlock::iterator at = J->getFirstNonPHIIt();
+      std::function<Value *(Value *)> remake = [&](Value *V) -> Value * {
+        auto *I = dyn_cast<Instruction>(V);
+        if (!before(I)) return V;
+        auto it = copy.find(I);
+        if (it != copy.end()) return it->second;
+        Instruction *N = I->clone();
+        for (Use &U : N->operands()) U.set(remake(U.get()));   // the operands' copies are inserted first
+        N->insertBefore(at);
+        if (I->hasName()) N->setName(I->getName() + ".rm");
+        if (auto *L = dyn_cast<LoadInst>(N)) { L->setVolatile(true); ++nLoads; }
+        else if (const InlineAsm *IA = lift_frame_pure_csr_read(*N)) {
+          cast<CallInst>(N)->setCalledOperand(InlineAsm::get(IA->getFunctionType(), IA->getAsmString(), IA->getConstraintString(), /*hasSideEffects=*/true,
+                                                              IA->isAlignStack(), IA->getDialect(), IA->canThrow()));
+          ++nCsr;
+        }
+        ++nCloned;
+        return copy[I] = N;
+      };
+      for (Instruction *V : need) {
+        if (!pure(V)) { ++nKept; continue; }
+        remake(V);
+        ++nValues;
+      }
+      for (auto &KV : copy) {
+        SmallVector<Use *, 8> uses;
+        for (Use &U : KV.first->uses()) uses.push_back(&U);
+        for (Use *U : uses) {
+          auto *UI = dyn_cast<Instruction>(U->getUser());
+          if (!UI || !D.count(UI->getParent())) continue;
+          if (auto *PN = dyn_cast<PHINode>(UI)) {
+            if (PN->getParent() == J || !D.count(PN->getIncomingBlock(*U))) continue;
+          } else if (copy.count(UI) == 0 && UI->getParent() == J) {
+            // an instruction of J itself: only those behind the copies may use them
+            bool behind = false;
+            for (auto It = at; It != J->end(); ++It) if (&*It == UI) { behind = true; break; }
+            if (!behind) continue;
+          }
+          U->set(KV.second);
+        }
+      }
+    }
+    if (doP) {
+      SmallVector<PHINode *, 64> zero;   // i64 phis of J that are 0 when the loop was skipped
+      for (PHINode &PN : J->phis()) {
+        if (!PN.getType()->isIntegerTy(64) || PN.getNumIncomingValues() != 2) continue;
+        auto *C = dyn_cast<ConstantInt>(PN.getIncomingValueForBlock(Z));
+        if (C && C->isZero()) zero.push_back(&PN);
+      }
+      DenseMap<PHINode *, PHINode *> partner;
+      for (PHINode *P : zero) {
+        PHINode *Q = nullptr;
+        bool ok = !P->use_empty();
+        for (User *U : P->users()) {
+          auto *O = dyn_cast<BinaryOperator>(U);
+          if (!O || O->getOpcode() != Instruction::Or) { ok = false; break; }
+          auto *Other = dyn_cast<PHINode>(O->getOperand(0) == P ? O->getOperand(1) : O->getOperand(0));
+          if (!Other || Other == P || !is_contained(zero, Other) || (Q && Q != Other)) { ok = false; break; }
+          Q = Other;
+        }
+        if (ok && Q) partner[P] = Q;
+      }
+      for (PHINode *P : zero) {
+        auto it = partner.find(P);
+        if (it == partner.end()) continue;
+        PHINode *Q = it->second;
+        auto back = partner.find(Q);
+        if (back == partner.end() || back->second != P) continue;
+        partner.erase(Q);   // each pair once
+        SmallVector<BinaryOperator *, 4> ors;
+        bool disjoint = true;
+        for (User *U : P->users()) { auto *O = cast<BinaryOperator>(U); ors.push_back(O); disjoint &= cast<PossiblyDisjointInst>(O)->isDisjoint(); }
+        IRBuilder<> B(X->getTerminator());
+        Value *Packed = B.CreateOr(P->getIncomingValueForBlock(X), Q->getIncomingValueForBlock(X), "lf.pk");
+        if (auto *PD = dyn_cast<PossiblyDisjointInst>(Packed)) PD->setIsDisjoint(disjoint);
+        PHINode *N = PHINode::Create(P->getType(), 2, "lf.pkphi", P->getIterator());
+        N->addIncoming(ConstantInt::get(P->getType(), 0), Z);
+        N->addIncoming(Packed, X);
+        for (BinaryOperator *O : ors) { O->replaceAllUsesWith(N); O->eraseFromParent(); }
+        P->eraseFromParent();
+        Q->eraseFromParent();
+        ++nPairs;
+      }
+    }
+    bool edge = false;
+    if (doE && count(successors(Z), J) == 1) {
+      BasicBlock *E = BasicBlock::Create(Ctx, Z->getName() + ".edge." + J->getName(), &F);
+      IRBuilder<> B(E);
+      B.CreateCall(InlineAsm::get(FunctionType::get(Type::getVoidTy(Ctx), false), "", "", /*hasSideEffects=*/true))->setTailCall();
+      B.CreateBr(J);
+      Z->getTerminator()->replaceSuccessorWith(J, E);
+      J->replacePhiUsesWith(Z, E);
+      edge = true;
+    }
+    fprintf(stderr, "[CuPBoP] lifted frame (CUPBOP_LIFT_FRAME=%s): %s: join %s; R: %u values recomputed behind the K loop (%u instructions: %u parameter loads, "
+                    "%u CSR reads), %u kept; P: %u accumulator pairs packed; E: %s\n", sel.c_str(), F.getName().str().c_str(), J->getName().str().c_str(),
+            nValues, nCloned, nLoads, nCsr, nKept, nPairs, edge ? "edge block added" : "no edge block");
+  }
 }

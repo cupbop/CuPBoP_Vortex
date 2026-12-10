@@ -2308,6 +2308,26 @@ bool vortexSupportsTf32Mma() {
   return tensor_cfg_known() && vortexConfigHasFlag("-DVX_CFG_EXT_TCU_ENABLE") &&
          vortexConfigHasFlag("-DVX_CFG_TCU_TF32_ENABLE");
 }
+// Whether the target Vortex tree has asynchronous WGMMA groups: wgmma_async / wgmma_async_commit<Queue> in
+// vt::wgmma_context and the group control instruction (CUSTOM0, funct7 = 2, funct3 = 4). Trees with wgmma_sync
+// only (e.g. the dtcu tree, v3.0-502) complete every tile op at its own instruction and have no group queue, so
+// the group control instruction must not be emitted for them (it is not decoded there). The device runtime makes
+// the matching choice at compile time (__cupbop_wgmma_has_async in cudaKernelImpl.cpp).
+// CUPBOP_WGMMA_ASYNC=0|1 forces the answer; otherwise it is read from $VORTEX_HOME/sw/kernel/include/vx_tensor.h,
+// and a tree that cannot be inspected counts as asynchronous (the behaviour before this check existed).
+static bool vortexHasWgmmaGroups() {
+  static int cached = -1;
+  if (cached >= 0) return cached;
+  cached = 1;
+  if (const char *forced = std::getenv("CUPBOP_WGMMA_ASYNC")) {
+    cached = std::atoi(forced) != 0;
+  } else if (const char *home = std::getenv("VORTEX_HOME")) {
+    auto header = MemoryBuffer::getFile(std::string(home) + "/sw/kernel/include/vx_tensor.h");
+    if (header) cached = (*header)->getBuffer().contains("wgmma_async");
+  }
+  if (!cached) errs() << "[CuPBoP] wgmma: synchronous target (no wgmma_async in vx_tensor.h): group control instructions are not emitted\n";
+  return cached;
+}
 // Vortex config flag that gates element type t on the TCU (RTL: VX_tcu_pkg / tfr_mul_join; SimX implements
 // every dense type once VX_CFG_EXT_TCU_ENABLE is on, but a build for a type the RTL leaves out is not real).
 static const char *tensor_type_flag(const std::string &t) {
@@ -3113,6 +3133,9 @@ void replace_asm_call(llvm::Module *M) {
             // RISC-V asm the translator emitted itself (read_cta_csr), not PTX: keep it
             if (asm_str.rfind("csrr ", 0) == 0)
               continue;
+            // likewise the Vortex packed-halfword load that lo-mma emits with LO_TRANS_PACK=1 (lift_opt/liftopt.cpp, packLh)
+            if (asm_str.rfind(".insn r 0x0b, 2, 4,", 0) == 0)
+              continue;
 
             if (compound_global_memory_asm(asm_str)) {
               errs() << "error: unsupported compound PTX memory asm in " << F->getName() << ": " << asm_str << '\n';
@@ -3290,7 +3313,7 @@ void replace_asm_call(llvm::Module *M) {
                     if (count) pending = count->getZExtValue();
                   }
                   if (!groups) continue; // The synchronous MMA helpers already completed the operation.
-                  if (!earlyWgmmaCommits.count(Call)) {
+                  if (!earlyWgmmaCommits.count(Call) && vortexHasWgmmaGroups()) {
                     const std::string encoding = ".insn r 0x0b, 4, 2, x" + std::to_string(board) +
                                                  ", x" + std::to_string(operation) + ", x" + std::to_string(pending);
                     auto *type = FunctionType::get(Type::getVoidTy(context), false);
